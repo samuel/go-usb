@@ -1,0 +1,237 @@
+package usb
+
+import (
+	"context"
+	"sync"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+	"samuelks.com/usb/internal/usbfs"
+)
+
+// completer receives a reaped URB. It is implemented by Transfer and
+// IsoTransfer.
+type completer interface {
+	complete(u *usbfs.URB)
+}
+
+// baseTransfer holds the completion state shared by Transfer and IsoTransfer.
+type baseTransfer struct {
+	handle *DeviceHandle
+	urb    *usbfs.URB // kept alive while in flight
+	done   chan struct{}
+
+	mu        sync.Mutex
+	completed bool
+	status    TransferStatus
+	err       error
+}
+
+// Done is closed when the transfer completes, whether successfully, with an
+// error, or after cancellation.
+func (t *baseTransfer) Done() <-chan struct{} {
+	return t.done
+}
+
+// Status returns the completion status. Only valid after Done is closed.
+func (t *baseTransfer) Status() TransferStatus {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status
+}
+
+// Cancel requests cancellation of an in-flight transfer. It returns once the
+// request is issued; the transfer then completes with TransferCancelled and Done
+// is closed. Cancelling a completed transfer does nothing.
+func (t *baseTransfer) Cancel() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.completed || t.urb == nil {
+		return nil
+	}
+	return t.handle.desc.DiscardURB(t.urb)
+}
+
+// waitDone blocks until the transfer completes, returning its error. If ctx is
+// cancelled first it cancels the transfer and waits for it to finish, so the
+// kernel is done with the buffer, before returning ctx.Err().
+func (t *baseTransfer) waitDone(ctx context.Context) error {
+	select {
+	case <-t.done:
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.err
+	case <-ctx.Done():
+		_ = t.Cancel()
+		<-t.done
+		t.mu.Lock()
+		status, err := t.status, t.err
+		t.mu.Unlock()
+		// Prefer the context error unless the transfer completed normally
+		// before the cancellation took effect.
+		if status == TransferCancelled {
+			return ctx.Err()
+		}
+		return err
+	}
+}
+
+// Transfer is an in-flight or completed asynchronous bulk or interrupt transfer.
+// Obtain one from DeviceHandle.SubmitBulk or SubmitInterrupt, then await it with
+// Wait, or select on Done and read Result.
+type Transfer struct {
+	baseTransfer
+	buf []byte // kept alive while in flight; IN data lands here
+	n   int
+}
+
+// SubmitBulk submits an asynchronous bulk transfer on the given endpoint. For IN
+// transfers the data lands in buf. Do not touch buf until the transfer
+// completes.
+func (h *DeviceHandle) SubmitBulk(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
+	return h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, buf)
+}
+
+// SubmitInterrupt submits an asynchronous interrupt transfer on the given
+// endpoint. For IN transfers the data lands in buf. Do not touch buf until the
+// transfer completes.
+func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
+	return h.submit(usbfs.URBTypeInterrupt, endpoint, dir, 0, buf)
+}
+
+// submit builds a bulk or interrupt URB and registers it. numberOfPackets
+// carries the stream id for SubmitBulkStream and is 0 otherwise.
+func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberOfPackets int32, buf []byte) (*Transfer, error) {
+	var bufPtr uintptr
+	if len(buf) != 0 {
+		bufPtr = uintptr(unsafe.Pointer(&buf[0]))
+	}
+	urb := h.getURB()
+	urb.Type = urbType
+	urb.Endpoint = byte(endpoint) | byte(dir)
+	urb.Buffer = bufPtr
+	urb.BufferLength = int32(len(buf))
+	urb.NumberOfPackets = numberOfPackets
+	t := &Transfer{
+		baseTransfer: baseTransfer{handle: h, urb: urb, done: make(chan struct{})},
+		buf:          buf,
+	}
+	if err := h.register(t, urb); err != nil {
+		h.putURB(urb)
+		return nil, err
+	}
+	return t, nil
+}
+
+// getURB returns a zeroed URB from the per-handle pool, allocating only when the
+// pool is empty. It is paired with putURB, which is called from complete once the
+// kernel has reaped the URB and no longer references it.
+func (h *DeviceHandle) getURB() *usbfs.URB {
+	if v := h.urbPool.Get(); v != nil {
+		u := v.(*usbfs.URB)
+		*u = usbfs.URB{}
+		return u
+	}
+	return &usbfs.URB{}
+}
+
+func (h *DeviceHandle) putURB(u *usbfs.URB) {
+	if u != nil {
+		h.urbPool.Put(u)
+	}
+}
+
+// register assigns an id, stores the completer, lazily starts the event loop and
+// submits the URB, unregistering it on failure. It holds amu across the submit so
+// a completion can only be dispatched once the transfer is in the map.
+func (h *DeviceHandle) register(c completer, urb *usbfs.URB) error {
+	h.amu.Lock()
+	defer h.amu.Unlock()
+	if h.asyncClosed {
+		return ErrHandleClosed
+	}
+	if !h.asyncStarted {
+		if err := h.desc.StartAsync(h.onComplete); err != nil {
+			return err
+		}
+		h.asyncStarted = true
+	}
+	id := h.nextID
+	h.nextID++
+	urb.UserContext = uintptr(id)
+	h.transfers[id] = c
+	if err := h.desc.SubmitURB(urb); err != nil {
+		delete(h.transfers, id)
+		return err
+	}
+	return nil
+}
+
+// onComplete dispatches a reaped URB to its transfer. It runs on the poller
+// goroutine.
+func (h *DeviceHandle) onComplete(u *usbfs.URB) {
+	id := uint64(u.UserContext)
+	h.amu.Lock()
+	c := h.transfers[id]
+	delete(h.transfers, id)
+	h.amu.Unlock()
+	if c != nil {
+		c.complete(u)
+	}
+}
+
+// statusFromURB maps a kernel URB status, 0 or a negative errno, to a
+// TransferStatus.
+func statusFromURB(status int32) TransferStatus {
+	switch {
+	case status == 0:
+		return TransferCompleted
+	case status == -int32(unix.EPIPE):
+		return TransferStall
+	case status == -int32(unix.ECONNRESET), status == -int32(unix.ENOENT):
+		return TransferCancelled
+	case status == -int32(unix.ESHUTDOWN), status == -int32(unix.ENODEV):
+		return TransferNoDevice
+	case status == -int32(unix.EOVERFLOW):
+		return TransferOverflow
+	default:
+		return TransferError
+	}
+}
+
+// complete records the result and closes Done. It is idempotent: a natural reap
+// can race a Close or disconnect drain, and only the first call wins.
+func (t *Transfer) complete(u *usbfs.URB) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.completed {
+		return
+	}
+	t.completed = true
+	t.n = int(u.ActualLength)
+	t.status = statusFromURB(u.Status)
+	t.err = statusError(t.status)
+	t.handle.putURB(t.urb)
+	t.urb = nil
+	close(t.done)
+}
+
+// Result returns the number of bytes transferred and any error. It is valid only
+// after Done is closed. For IN transfers the data is in the first n bytes of the
+// submitted buffer.
+func (t *Transfer) Result() (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.n, t.err
+}
+
+// Wait blocks until the transfer completes and returns its result. If ctx is
+// cancelled first, Wait cancels the transfer and waits for it to finish, so the
+// kernel is done with the buffer, before returning ctx.Err().
+func (t *Transfer) Wait(ctx context.Context) (int, error) {
+	err := t.waitDone(ctx)
+	t.mu.Lock()
+	n := t.n
+	t.mu.Unlock()
+	return n, err
+}

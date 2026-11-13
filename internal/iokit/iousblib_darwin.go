@@ -1,0 +1,385 @@
+package iokit
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
+
+// IOReturn codes worth distinguishing to callers. Others surface as a generic
+// error carrying the hex code.
+var (
+	// ErrExclusiveAccess is returned when another process or a kernel driver has
+	// already opened the device or interface exclusively. It is the usual reason
+	// an open fails on macOS.
+	ErrExclusiveAccess = errors.New("iokit: exclusive access (device/interface in use)")
+	// ErrNoDevice is returned when the device is no longer connected.
+	ErrNoDevice = errors.New("iokit: no such device (disconnected)")
+)
+
+const (
+	krExclusiveAccess = 0xe00002c5
+	krNoDevice        = 0xe00002c0
+)
+
+// ioReturnError maps an IOReturn to an error, or nil for success.
+func ioReturnError(kr int32) error {
+	switch uint32(kr) {
+	case 0:
+		return nil
+	case krExclusiveAccess:
+		return ErrExclusiveAccess
+	case krNoDevice:
+		return ErrNoDevice
+	default:
+		return fmt.Errorf("IOReturn %#x", uint32(kr))
+	}
+}
+
+// IOUSBLib is reached through IOKit's CFPlugIn (COM) mechanism:
+// IOCreatePlugInInterfaceForService turns a service into a plugin, then
+// QueryInterface hands back a COM interface, a pointer to a pointer to a vtable
+// of function pointers. Those pointers are called with purego.SyscallN, passing
+// the interface pointer itself as the implicit "self" first argument. The vtable
+// layouts below come from IOUSBLib.h and are stable ABI.
+//
+// The IUNKNOWN_C_GUTS prefix occupies indices 0 to 3 (_reserved, QueryInterface,
+// AddRef, Release); an interface's own methods start at index 4.
+const (
+	vtQueryInterface = 1
+	vtRelease        = 3
+
+	// IOUSBDeviceInterface method indices.
+	vtCreateDeviceAsyncEventSource = 4
+	vtUSBDeviceOpen                = 8
+	vtUSBDeviceClose               = 9
+	vtGetConfiguration             = 22
+	vtSetConfiguration             = 23
+	vtResetDevice                  = 25
+	vtCreateInterfaceIterator      = 28
+
+	// vtDeviceRequestAsyncTO is the asynchronous, timeout-bearing control request.
+	// Control transfers use it and wait on the run loop for the completion,
+	// because the modern IOUSBHost stack does not reliably complete the
+	// synchronous DeviceRequest variants: they return kIOUSBTransactionTimeout
+	// even as data moves on the bus.
+	vtDeviceRequestAsyncTO = 31
+)
+
+// controlTimeoutMs bounds a control transfer through the request's no-data and
+// completion timeouts. Register operations complete in microseconds, so this only
+// guards against a wedged device.
+const controlTimeoutMs = 1000
+
+// Well-known CFUUID byte sequences. The plugin type UUIDs are needed as a
+// CFUUIDRef for IOCreatePlugInInterfaceForService, the interface ID UUIDs as raw
+// CFUUIDBytes for QueryInterface.
+var (
+	uuidCFPlugInInterface     = [16]byte{0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4, 0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F}
+	uuidIOUSBDeviceUserClient = [16]byte{0x9D, 0xC7, 0xB7, 0x80, 0x9E, 0xC0, 0x11, 0xD4, 0xA5, 0x4F, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61}
+	// kIOUSBDeviceInterfaceID500, macOS 10.7.3 and later. Requested instead of the
+	// base interface so the vtable includes DeviceRequestAsyncTO. COM only
+	// appends, so the base method indices are unchanged.
+	uuidIOUSBDeviceInterface   = [16]byte{0xA3, 0x3C, 0xF0, 0x47, 0x4B, 0x5B, 0x48, 0xE2, 0xB5, 0x7D, 0x02, 0x07, 0xFC, 0xEA, 0xE1, 0x3B}
+	uuidIOUSBInterfaceUserClnt = [16]byte{0x2D, 0x97, 0x86, 0xC6, 0x9E, 0xF3, 0x11, 0xD4, 0xAD, 0x51, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61}
+	// kIOUSBInterfaceInterfaceID650, macOS 10.9 and later. A strict superset of
+	// the base interface that also exposes the isochronous and bulk-stream
+	// methods, so one interface object serves every transfer type.
+	uuidIOUSBInterfaceInterface650 = [16]byte{0x08, 0x15, 0x1A, 0x89, 0x80, 0x81, 0x40, 0x87, 0x8F, 0x9E, 0x0A, 0xFE, 0xDF, 0xDB, 0x5D, 0x9F}
+)
+
+// CFUUIDRefs created once from the byte sequences above.
+var (
+	cfPlugInInterfaceID   uintptr
+	cfUSBDeviceUserClient uintptr
+	cfUSBIfaceUserClient  uintptr
+)
+
+func cfUUID(b [16]byte) uintptr {
+	return cfUUIDGetConstantUUIDWithBytes(0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])
+}
+
+func initUUIDs() {
+	cfPlugInInterfaceID = cfUUID(uuidCFPlugInInterface)
+	cfUSBDeviceUserClient = cfUUID(uuidIOUSBDeviceUserClient)
+	cfUSBIfaceUserClient = cfUUID(uuidIOUSBInterfaceUserClnt)
+}
+
+// vtable returns the function pointer at an index of a COM interface's vtable.
+// The offset uses unsafe.Add so it does not trip vet's unsafeptr check, which
+// fires on uintptr arithmetic inside an unsafe.Pointer conversion.
+func vtable(iface unsafe.Pointer, index int) uintptr {
+	vptr := *(*unsafe.Pointer)(iface)
+	return *(*uintptr)(unsafe.Add(vptr, uintptr(index)*unsafe.Sizeof(uintptr(0))))
+}
+
+// callIface invokes a vtable method on iface, which is passed as "self", and
+// returns the IOReturn.
+func callIface(iface unsafe.Pointer, index int, args ...uintptr) int32 {
+	all := make([]uintptr, 0, len(args)+1)
+	all = append(all, uintptr(iface))
+	all = append(all, args...)
+	r1, _, _ := purego.SyscallN(vtable(iface, index), all...)
+	return int32(r1)
+}
+
+// releaseIface calls COM Release on an interface.
+func releaseIface(iface unsafe.Pointer) {
+	if iface != nil {
+		callIface(iface, vtRelease)
+	}
+}
+
+// queryInterface invokes COM QueryInterface(iface, iid, &out). The CFUUIDBytes are
+// passed by value, which the ABI delivers in two registers, so the 16 bytes are
+// split into two arguments.
+func queryInterface(iface unsafe.Pointer, iid [16]byte) (unsafe.Pointer, int32) {
+	// CFUUIDBytes is the 16 UUID bytes in order. macOS runs only on
+	// little-endian architectures.
+	lo := binary.LittleEndian.Uint64(iid[0:8])
+	hi := binary.LittleEndian.Uint64(iid[8:16])
+	var out unsafe.Pointer
+	r1, _, _ := purego.SyscallN(vtable(iface, vtQueryInterface), uintptr(iface), uintptr(lo), uintptr(hi), uintptr(unsafe.Pointer(&out)))
+	return out, int32(r1)
+}
+
+// createPluginInterface turns an io_service_t into a COM interface by creating
+// the CFPlugIn of plugInType and querying it for iid.
+func createPluginInterface(service uint32, plugInType uintptr, iid [16]byte) (unsafe.Pointer, error) {
+	var plugin unsafe.Pointer
+	var score int32
+	if kr := ioCreatePlugInInterface(service, plugInType, cfPlugInInterfaceID, &plugin, &score); kr != 0 || plugin == nil {
+		return nil, fmt.Errorf("iokit: IOCreatePlugInInterfaceForService failed: %w", ioReturnError(kr))
+	}
+	defer releaseIface(plugin)
+	iface, hr := queryInterface(plugin, iid)
+	if hr != 0 || iface == nil {
+		return nil, fmt.Errorf("iokit: QueryInterface failed: HRESULT %#x", uint32(hr))
+	}
+	return iface, nil
+}
+
+// findServiceByLocationID returns the io_service_t for the IOUSBHostDevice with
+// the given locationID, or 0 if none matches. The caller must release it.
+func findServiceByLocationID(loc uint32) uint32 {
+	matching := ioServiceMatching("IOUSBHostDevice")
+	if matching == 0 {
+		return 0
+	}
+	var iter uint32
+	if ioServiceGetMatchingServices(0, matching, &iter) != kernSuccess {
+		return 0
+	}
+	defer ioObjectRelease(iter)
+	for {
+		svc := ioIteratorNext(iter)
+		if svc == 0 {
+			return 0
+		}
+		props := propsOf(svc)
+		if v, ok := props["locationID"].(int64); ok && uint32(v) == loc {
+			return svc // caller releases
+		}
+		ioObjectRelease(svc)
+	}
+}
+
+// ioUSBDevRequestTO mirrors IOUSBDevRequestTO, the timeout-bearing form of
+// IOUSBDevRequest. IOKit reads its fields in host order.
+type ioUSBDevRequestTO struct {
+	bmRequestType     uint8
+	bRequest          uint8
+	wValue            uint16
+	wIndex            uint16
+	wLength           uint16
+	pData             uintptr
+	wLenDone          uint32
+	noDataTimeout     uint32
+	completionTimeout uint32
+}
+
+// Device is an opened IOUSBDeviceInterface. It is not safe for concurrent use.
+type Device struct {
+	dev unsafe.Pointer // IOUSBDeviceInterface**
+
+	// Async completion machinery, started lazily on the first async submit.
+	asyncOnce    sync.Once
+	asyncErr     error
+	rl           *runLoop
+	srcMu        sync.Mutex
+	ifaceSources map[*Interface]struct{} // interface sources already on the loop
+}
+
+// OpenDevice opens the device with the given locationID for device requests. The
+// returned Device must be closed.
+func OpenDevice(locationID uint32) (*Device, error) {
+	if err := load(); err != nil {
+		return nil, err
+	}
+	svc := findServiceByLocationID(locationID)
+	if svc == 0 {
+		return nil, fmt.Errorf("iokit: no USB device with locationID %#x", locationID)
+	}
+	defer ioObjectRelease(svc)
+
+	iface, err := createPluginInterface(svc, cfUSBDeviceUserClient, uuidIOUSBDeviceInterface)
+	if err != nil {
+		return nil, err
+	}
+	if kr := callIface(iface, vtUSBDeviceOpen); kr != kernSuccess {
+		releaseIface(iface)
+		return nil, fmt.Errorf("iokit: USBDeviceOpen failed: %w", ioReturnError(kr))
+	}
+	return &Device{dev: iface}, nil
+}
+
+// Close stops the async run loop and closes and releases the device interface.
+func (d *Device) Close() error {
+	if d.dev == nil {
+		return nil
+	}
+	if d.rl != nil {
+		d.rl.stop()
+	}
+	callIface(d.dev, vtUSBDeviceClose)
+	releaseIface(d.dev)
+	d.dev = nil
+	return nil
+}
+
+// EnsureInterfaceAsync starts the async run loop and adds the interface's event
+// source to it, so async transfers on its pipes deliver completions. It is
+// idempotent per interface.
+func (d *Device) EnsureInterfaceAsync(in *Interface) error {
+	if err := d.startAsync(); err != nil {
+		return err
+	}
+	d.srcMu.Lock()
+	defer d.srcMu.Unlock()
+	if _, ok := d.ifaceSources[in]; ok {
+		return nil
+	}
+	source, err := in.CreateAsyncEventSource()
+	if err != nil {
+		return err
+	}
+	d.rl.addSource(source)
+	d.ifaceSources[in] = struct{}{}
+	return nil
+}
+
+// StopAsync stops the async run loop and joins its thread, so no further
+// completion callback can fire. It is idempotent.
+func (d *Device) StopAsync() {
+	if d.rl != nil {
+		d.rl.stop()
+	}
+}
+
+// startAsync creates the device's async event source and starts the run-loop
+// thread. The device source keeps the loop alive; EnsureInterfaceAsync adds the
+// interface sources.
+func (d *Device) startAsync() error {
+	d.asyncOnce.Do(func() {
+		d.ifaceSources = map[*Interface]struct{}{}
+		source, err := d.createAsyncEventSource()
+		if err != nil {
+			d.asyncErr = err
+			return
+		}
+		d.rl = &runLoop{}
+		d.asyncErr = d.rl.start(source)
+	})
+	return d.asyncErr
+}
+
+// Control performs a control transfer on endpoint zero and returns the number of
+// bytes transferred. data is the optional data stage buffer, and its length is
+// the request's wLength.
+func (d *Device) Control(requestType, request byte, value, index uint16, data []byte) (int, error) {
+	// The transfer is issued asynchronously and awaited on the run loop.
+	if err := d.startAsync(); err != nil {
+		return 0, err
+	}
+
+	// IOKit reads the request block and data buffer at raw addresses, so they
+	// must not move until the completion fires.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	req := &ioUSBDevRequestTO{
+		bmRequestType:     requestType,
+		bRequest:          request,
+		wValue:            value,
+		wIndex:            index,
+		wLength:           uint16(len(data)),
+		noDataTimeout:     controlTimeoutMs,
+		completionTimeout: controlTimeoutMs,
+	}
+	pinner.Pin(req)
+	if len(data) != 0 {
+		pinner.Pin(&data[0])
+		req.pData = uintptr(unsafe.Pointer(&data[0]))
+	}
+
+	type completion struct {
+		status uint32
+		n      int
+	}
+	ch := make(chan completion, 1)
+	id := registerCompletion(func(status uint32, n int) { ch <- completion{status, n} })
+
+	// DeviceRequestAsyncTO(self, req, callback, refCon). The completion fires on
+	// the run-loop thread with the status and bytes transferred.
+	kr := callIface(d.dev, vtDeviceRequestAsyncTO, uintptr(unsafe.Pointer(req)), asyncCallbackFunc(), uintptr(id))
+	if kr != kernSuccess {
+		unregisterCompletion(id)
+		return 0, fmt.Errorf("iokit: DeviceRequestAsyncTO failed: %w", ioReturnError(kr))
+	}
+	res := <-ch
+	if res.status != uint32(kernSuccess) {
+		return 0, fmt.Errorf("iokit: DeviceRequest failed: %w", ioReturnError(int32(res.status)))
+	}
+	return res.n, nil
+}
+
+// GetConfiguration returns the device's current bConfigurationValue.
+func (d *Device) GetConfiguration() (uint8, error) {
+	var cfg uint8
+	if kr := callIface(d.dev, vtGetConfiguration, uintptr(unsafe.Pointer(&cfg))); kr != kernSuccess {
+		return 0, fmt.Errorf("iokit: GetConfiguration failed: %w", ioReturnError(kr))
+	}
+	return cfg, nil
+}
+
+// SetConfiguration selects the active configuration by bConfigurationValue.
+func (d *Device) SetConfiguration(cfg uint8) error {
+	if kr := callIface(d.dev, vtSetConfiguration, uintptr(cfg)); kr != kernSuccess {
+		return fmt.Errorf("iokit: SetConfiguration failed: %w", ioReturnError(kr))
+	}
+	return nil
+}
+
+// Reset issues a port reset. The system re-enumerates the device, so the handle
+// may become invalid.
+func (d *Device) Reset() error {
+	if kr := callIface(d.dev, vtResetDevice); kr != kernSuccess {
+		return fmt.Errorf("iokit: ResetDevice failed: %w", ioReturnError(kr))
+	}
+	return nil
+}
+
+// createAsyncEventSource creates the device's CFRunLoopSource, which delivers
+// completions for async device requests. Async pipe transfers use the
+// interface's own source instead.
+func (d *Device) createAsyncEventSource() (uintptr, error) {
+	var source uintptr
+	if kr := callIface(d.dev, vtCreateDeviceAsyncEventSource, uintptr(unsafe.Pointer(&source))); kr != kernSuccess {
+		return 0, fmt.Errorf("iokit: CreateDeviceAsyncEventSource failed: %w", ioReturnError(kr))
+	}
+	return source, nil
+}

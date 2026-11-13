@@ -1,0 +1,390 @@
+//go:build linux
+
+package usbfs
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+type USBFSSpeed int
+
+const (
+	USBFSSpeedUnknown   USBFSSpeed = 0
+	USBFSSpeedLow       USBFSSpeed = 1
+	USBFSSpeedFull      USBFSSpeed = 2
+	USBFSSpeedHigh      USBFSSpeed = 3
+	USBFSSpeedWireless  USBFSSpeed = 4
+	USBFSSpeedSuper     USBFSSpeed = 5
+	USBFSSpeedSuperPlus USBFSSpeed = 6
+)
+
+// See https://www.beyondlogic.org/usbnutshell/usb6.shtml
+type usbfsCtrlTransfer struct {
+	// RequestType is bmRequestType: bit 7 the direction (1 = device to host),
+	// bits 6-5 the type (standard, class, vendor), bits 4-0 the recipient
+	// (device, interface, endpoint, other).
+	RequestType byte
+	Request     byte
+	Value       uint16
+	Index       uint16
+	Length      uint16
+	TimeoutMs   uint32
+	Data        uintptr
+}
+
+// usbfsIoctl proxies an ioctl to the driver bound to an interface.
+type usbfsIoctl struct {
+	// Iface is the interface number; negative values are reserved.
+	Iface int32
+	// Code must encode the size and direction of Data, as Ioctlnum does.
+	Code uint32
+	Data uintptr
+}
+
+type DeviceDesc struct {
+	// fd is the raw file descriptor for the usbfs device node, owned directly
+	// rather than through an *os.File so it is not registered with the Go
+	// runtime netpoller: the async event loop adds it to its own epoll instance,
+	// and os.File.Fd would flip it to blocking mode.
+	fd int
+
+	asyncOnce     sync.Once
+	asyncStartErr error // recorded once so a retry reports it, never a false nil
+	epfd, evfd    int
+	pollerDone    chan struct{}
+
+	amu        sync.Mutex
+	completion func(*URB)
+	inflight   map[*URB]struct{}
+	closing    bool
+}
+
+func OpenDevice(path string) (*DeviceDesc, error) {
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &DeviceDesc{
+		fd:       fd,
+		epfd:     -1,
+		evfd:     -1,
+		inflight: map[*URB]struct{}{},
+	}, nil
+}
+
+func (d *DeviceDesc) Close() error {
+	d.stopAsync()
+	return unix.Close(d.fd)
+}
+
+// usbfsCapability is a USBDEVFS_CAP_* flag returned by Capabilities.
+//
+//nolint:unused // full reference set; only a subset is interpreted today
+type usbfsCapability uint32
+
+//nolint:unused // full reference set; only a subset is interpreted today
+const (
+	usbfsCapabilityZeroPacket          usbfsCapability = 0x01
+	usbfsCapabilityBulkContinuation    usbfsCapability = 0x02
+	usbfsCapabilityNoPacketSizeLim     usbfsCapability = 0x04
+	usbfsCapabilityBulkScatterGather   usbfsCapability = 0x08
+	usbfsCapabilityReapAfterDisconnect usbfsCapability = 0x10
+)
+
+func (d *DeviceDesc) Capabilities(ctx context.Context) (uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	var caps uint32
+	_, err := ioctl(d.fd, USBDEVFS_GET_CAPABILITIES, unsafe.Pointer(&caps))
+	if err != nil {
+		return 0, fmt.Errorf("usb: failed to get capabilities: %w", err)
+	}
+	return caps, nil
+}
+
+func (d *DeviceDesc) Speed(ctx context.Context) (USBFSSpeed, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	r, err := ioctl(d.fd, USBDEVFS_GET_SPEED, nil)
+	if err != nil {
+		return 0, fmt.Errorf("usb: failed to get speed: %w", err)
+	}
+	return USBFSSpeed(r), nil
+}
+
+const maxDriverNameLength = 255
+
+type getDriverS struct {
+	Interface uint32
+	Driver    [maxDriverNameLength + 1]byte
+}
+
+func (d *DeviceDesc) Driver(ifno int) (string, error) {
+	drv := getDriverS{
+		Interface: uint32(ifno),
+	}
+	_, err := ioctl(d.fd, USBDEVFS_GETDRIVER, unsafe.Pointer(&drv))
+	if err == unix.ENODATA { // no driver bound
+		return "", nil
+	} else if err != nil {
+		return "", fmt.Errorf("usb: failed to get driver: %w", err)
+	}
+	// drv.Driver is a fixed-size NUL-padded C string.
+	name := drv.Driver[:]
+	if i := bytes.IndexByte(name, 0); i >= 0 {
+		name = name[:i]
+	}
+	return string(name), nil
+}
+
+const (
+	usbReqTypeEndpointOut = 0x00
+	usbReqTypeEndpointIn  = 0x80
+)
+
+// The standard USB device request codes (bRequest).
+//
+//nolint:unused // full reference set; only a subset is issued today
+const (
+	usbReqGetStatus        = 0x00
+	usbReqClearFeature     = 0x01
+	usbReqSetFeature       = 0x03
+	usbReqSetAddress       = 0x05
+	usbReqGetDescriptor    = 0x06
+	usbReqSetDescriptor    = 0x07
+	usbReqGetConfiguration = 0x08
+	usbReqSetConfiguration = 0x09
+	usbReqGetInterface     = 0x0a
+	usbReqSetInterface     = 0x0b
+	usbReqSynchFrame       = 0x0c
+	usbReqSetSel           = 0x30
+	usbReqSetIsochDelay    = 0x31
+)
+
+// effectiveTimeoutMs returns the milliseconds remaining until ctx's deadline, or
+// 0 when ctx has no deadline, which the kernel reads as "wait indefinitely". An
+// imminent deadline clamps to 1ms so it is never mistaken for 0.
+func effectiveTimeoutMs(ctx context.Context) int {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return max(1, int(time.Until(deadline).Milliseconds()))
+}
+
+// ControlTransfer performs a synchronous control transfer on endpoint zero and
+// returns the number of bytes transferred. data carries the payload in both
+// directions, distinguished by the direction bit in requestType. The transfer is
+// bounded by ctx's deadline, if any.
+func (d *DeviceDesc) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Deliberately not pinned; see the package documentation.
+	var dataPtr uintptr
+	if len(data) != 0 {
+		dataPtr = uintptr(unsafe.Pointer(&data[0]))
+	}
+	r, err := ioctl(d.fd, USBDEVFS_CONTROL, unsafe.Pointer(&usbfsCtrlTransfer{
+		RequestType: requestType,
+		Request:     request,
+		Value:       value,
+		Index:       index,
+		Length:      uint16(len(data)),
+		TimeoutMs:   uint32(effectiveTimeoutMs(ctx)),
+		Data:        dataPtr,
+	}))
+	runtime.KeepAlive(data)
+	if err != nil {
+		return 0, err
+	}
+	return r, nil
+}
+
+func (d *DeviceDesc) ActiveConfig(ctx context.Context) (int, error) {
+	var activeConfig [1]byte
+	_, err := d.ControlTransfer(ctx, usbReqTypeEndpointIn, usbReqGetConfiguration, 0, 0, activeConfig[:])
+	return int(activeConfig[0]), err
+}
+
+// ClaimInterface claims an interface that no other kernel driver has claimed.
+// The claim is released by ReleaseInterface or by closing the device. Using an
+// endpoint of an unclaimed, unbound interface claims it implicitly.
+func (d *DeviceDesc) ClaimInterface(ctx context.Context, ifaceNum int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ifno := int32(ifaceNum)
+	_, err := ioctl(d.fd, USBDEVFS_CLAIMINTERFACE, unsafe.Pointer(&ifno))
+	runtime.KeepAlive(&ifno)
+	if err != nil {
+		return fmt.Errorf("usb: failed to claim interface %d: %w", ifaceNum, err)
+	}
+	return nil
+}
+
+func (d *DeviceDesc) ReleaseInterface(ctx context.Context, ifaceNum int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ifno := int32(ifaceNum)
+	_, err := ioctl(d.fd, USBDEVFS_RELEASEINTERFACE, unsafe.Pointer(&ifno))
+	runtime.KeepAlive(&ifno)
+	if err != nil {
+		return fmt.Errorf("usb: failed to release interface %d: %w", ifaceNum, err)
+	}
+	return nil
+}
+
+type usbfsSetInterface struct {
+	Iface      uint32
+	AltSetting uint32
+}
+
+// SetInterface sets the alternate setting for an interface.
+func (d *DeviceDesc) SetInterfaceAlt(iface, altsetting int) error {
+	setinf := usbfsSetInterface{
+		Iface:      uint32(iface),
+		AltSetting: uint32(altsetting),
+	}
+	_, err := ioctl(d.fd, USBDEVFS_SETINTERFACE, unsafe.Pointer(&setinf))
+	runtime.KeepAlive(&setinf)
+	if err != nil {
+		return fmt.Errorf("usb: failed to set interface %d to alt setting %d: %w", iface, altsetting, err)
+	}
+	return nil
+}
+
+// SetConfiguration selects the active configuration by its bConfigurationValue.
+func (d *DeviceDesc) SetConfiguration(ctx context.Context, config int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cfg := uint32(config)
+	if _, err := ioctl(d.fd, USBDEVFS_SETCONFIGURATION, unsafe.Pointer(&cfg)); err != nil {
+		return fmt.Errorf("usb: failed to set configuration %d: %w", config, err)
+	}
+	runtime.KeepAlive(&cfg)
+	return nil
+}
+
+type usbfsDisconnectClaim struct {
+	Iface  uint32
+	Flags  uint32
+	Driver [maxDriverNameLength + 1]byte
+}
+
+func (d *DeviceDesc) DetachKernelDriverAndClaimInterface(ctx context.Context, ifaceNum int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	claim := usbfsDisconnectClaim{
+		Iface: uint32(ifaceNum),
+		Flags: 0x02, // USBFS_DISCONNECT_CLAIM_EXCEPT_DRIVER
+	}
+	copy(claim.Driver[:], "usbfs")
+	_, err := ioctl(d.fd, USBDEVFS_DISCONNECT_CLAIM, unsafe.Pointer(&claim))
+	if err == nil {
+		return nil
+	}
+
+	// TODO: on ENOTTY, fall back to DetachKernelDriver + ClaimInterface for
+	// kernels without the disconnect-and-claim ioctl.
+	return fmt.Errorf("usb: failed to detach and claim: %w", err)
+}
+
+func (d *DeviceDesc) AttachKernelDriver(ctx context.Context, ifaceNum int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	command := usbfsIoctl{
+		Iface: int32(ifaceNum),
+		Code:  uint32(USBDEVFS_CONNECT),
+		Data:  0,
+	}
+	_, err := ioctl(d.fd, USBDEVFS_IOCTL, unsafe.Pointer(&command))
+	runtime.KeepAlive(&command)
+	if err != nil {
+		return fmt.Errorf("usb: failed to attach kernel driver to interface %d: %w", ifaceNum, err)
+	}
+	return nil
+}
+
+type usbfsBulkTransfer struct {
+	Endpoint  uint32
+	Length    uint32
+	TimeoutMs uint32
+	Data      uintptr
+}
+
+type Direction int
+
+const (
+	DirectionOut Direction = 0x00
+	DirectionIn  Direction = 0x80
+)
+
+// BulkTransfer performs a synchronous transfer on the given endpoint and returns
+// the number of bytes transferred. It also serves interrupt endpoints: the kernel
+// inspects the endpoint descriptor and submits an interrupt URB when appropriate.
+// The transfer is bounded by ctx's deadline, if any.
+func (d *DeviceDesc) BulkTransfer(ctx context.Context, ep int, dir Direction, data []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	var dataPtr uintptr
+	if len(data) != 0 {
+		dataPtr = uintptr(unsafe.Pointer(&data[0]))
+	}
+	tx := &usbfsBulkTransfer{
+		Endpoint:  uint32(ep) | uint32(dir),
+		Length:    uint32(len(data)),
+		TimeoutMs: uint32(effectiveTimeoutMs(ctx)),
+		Data:      dataPtr,
+	}
+	r, err := ioctl(d.fd, USBDEVFS_BULK, unsafe.Pointer(tx))
+	runtime.KeepAlive(data)
+	if err != nil {
+		return 0, err
+	}
+	return r, nil
+}
+
+// ClearHalt clears a halt condition on a stalled endpoint and resets its data
+// toggle, by issuing CLEAR_FEATURE ENDPOINT_HALT.
+func (d *DeviceDesc) ClearHalt(ctx context.Context, endpoint int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ep := uint32(endpoint)
+	if _, err := ioctl(d.fd, USBDEVFS_CLEAR_HALT, unsafe.Pointer(&ep)); err != nil {
+		return fmt.Errorf("usb: failed to clear halt on endpoint %#x: %w", endpoint, err)
+	}
+	runtime.KeepAlive(&ep)
+	return nil
+}
+
+// ResetEndpoint resets an endpoint's data toggle and clears any halt without
+// issuing a request to the device.
+func (d *DeviceDesc) ResetEndpoint(ctx context.Context, endpoint int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ep := uint32(endpoint)
+	if _, err := ioctl(d.fd, USBDEVFS_RESETEP, unsafe.Pointer(&ep)); err != nil {
+		return fmt.Errorf("usb: failed to reset endpoint %#x: %w", endpoint, err)
+	}
+	runtime.KeepAlive(&ep)
+	return nil
+}

@@ -1,0 +1,464 @@
+package usb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"samuelks.com/usb/internal/usbfs"
+)
+
+// usbDevice is the subset of *usbfs.DeviceDesc that DeviceHandle depends on,
+// kept as an interface so tests can substitute a fake.
+type usbDevice interface {
+	Close() error
+	ClaimInterface(ctx context.Context, ifaceNum int) error
+	ReleaseInterface(ctx context.Context, ifaceNum int) error
+	DetachKernelDriverAndClaimInterface(ctx context.Context, ifaceNum int) error
+	AttachKernelDriver(ctx context.Context, ifaceNum int) error
+	DetachKernelDriver(ctx context.Context, ifaceNum int) error
+	SetInterfaceAlt(iface, altsetting int) error
+	SetConfiguration(ctx context.Context, config int) error
+	ActiveConfig(ctx context.Context) (int, error)
+	ResetDevice(ctx context.Context) error
+	ClaimPort(ctx context.Context, port int) error
+	ReleasePort(ctx context.Context, port int) error
+	ConnectInfo(ctx context.Context) (devNum uint32, lowSpeed bool, err error)
+	HubPortInfo(ctx context.Context) (numPorts int, ports []byte, err error)
+	DropPrivileges(ctx context.Context, allowedInterfacesMask uint32) error
+	Driver(ifno int) (string, error)
+	Capabilities(ctx context.Context) (uint32, error)
+	Speed(ctx context.Context) (usbfs.USBFSSpeed, error)
+	ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error)
+	BulkTransfer(ctx context.Context, ep int, dir usbfs.Direction, data []byte) (int, error)
+	ClearHalt(ctx context.Context, endpoint int) error
+	ResetEndpoint(ctx context.Context, endpoint int) error
+	StartAsync(onComplete func(*usbfs.URB)) error
+	SubmitURB(u *usbfs.URB) error
+	DiscardURB(u *usbfs.URB) error
+	AllocStreams(numStreams uint32, endpoints []byte) (int, error)
+	FreeStreams(endpoints []byte) error
+	MmapBuffer(length int) ([]byte, error)
+	MunmapBuffer(b []byte) error
+}
+
+// openDevice opens the device node at path. It is a variable so tests can
+// substitute a fake.
+var openDevice = func(path string) (usbDevice, error) {
+	d, err := usbfs.OpenDevice(path)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// Open opens the device for I/O. The device must have a DevPath, which
+// enumeration populates only for devices that expose a bus and device number.
+func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
+	if d.DevPath == "" {
+		return nil, errors.New("usb: device has no device node path (not openable)")
+	}
+	var cfg openConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	desc, err := openDevice(d.DevPath)
+	if err != nil {
+		return nil, fmt.Errorf("usb: failed to open %s: %w", d.DevPath, err)
+	}
+	return &DeviceHandle{
+		dev:        d,
+		desc:       desc,
+		autoDetach: cfg.autoDetach,
+		claimed:    map[int]struct{}{},
+		detached:   map[int]struct{}{},
+		transfers:  map[uint64]completer{},
+	}, nil
+}
+
+// DeviceHandle is an open handle to a USB device, through which transfers and
+// configuration operations are performed. It is safe for concurrent use:
+// control-plane operations are serialized, while transfers may run concurrently,
+// for example simultaneous IN and OUT on different endpoints.
+type DeviceHandle struct {
+	dev        *Device
+	desc       usbDevice
+	autoDetach bool
+
+	mu       sync.Mutex
+	claimed  map[int]struct{} // interfaces to release on Close
+	detached map[int]struct{} // interfaces whose driver to reattach on Close
+	closed   bool
+
+	// amu guards the async transfer state. It is distinct from mu so the
+	// completion callback never contends with Close.
+	amu          sync.Mutex
+	transfers    map[uint64]completer // in-flight transfers, keyed by URB id
+	nextID       uint64
+	asyncStarted bool
+	asyncClosed  bool
+
+	// urbPool recycles *usbfs.URB structs so the async hot path allocates no URB
+	// header. See getURB and putURB.
+	urbPool sync.Pool
+}
+
+// Device returns the Device this handle was opened from.
+func (h *DeviceHandle) Device() *Device {
+	return h.dev
+}
+
+// ClaimInterface claims an interface so its endpoints can be used. With
+// WithAutoDetachKernelDriver any bound kernel driver is detached first and
+// reattached on Close.
+func (h *DeviceHandle) ClaimInterface(ctx context.Context, ifaceNum int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	if h.autoDetach {
+		if err := h.desc.DetachKernelDriverAndClaimInterface(ctx, ifaceNum); err != nil {
+			return err
+		}
+		h.claimed[ifaceNum] = struct{}{}
+		h.detached[ifaceNum] = struct{}{}
+		return nil
+	}
+	if err := h.desc.ClaimInterface(ctx, ifaceNum); err != nil {
+		return err
+	}
+	h.claimed[ifaceNum] = struct{}{}
+	return nil
+}
+
+// ReleaseInterface releases a previously claimed interface.
+func (h *DeviceHandle) ReleaseInterface(ctx context.Context, ifaceNum int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	if err := h.desc.ReleaseInterface(ctx, ifaceNum); err != nil {
+		return err
+	}
+	delete(h.claimed, ifaceNum)
+	return nil
+}
+
+// DetachKernelDriverAndClaimInterface detaches any bound kernel driver and
+// claims the interface in one operation. The driver is reattached on Close.
+func (h *DeviceHandle) DetachKernelDriverAndClaimInterface(ctx context.Context, ifaceNum int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	if err := h.desc.DetachKernelDriverAndClaimInterface(ctx, ifaceNum); err != nil {
+		return err
+	}
+	h.claimed[ifaceNum] = struct{}{}
+	h.detached[ifaceNum] = struct{}{}
+	return nil
+}
+
+// AttachKernelDriver reattaches the kernel driver to an interface.
+func (h *DeviceHandle) AttachKernelDriver(ctx context.Context, ifaceNum int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	if err := h.desc.AttachKernelDriver(ctx, ifaceNum); err != nil {
+		return err
+	}
+	delete(h.detached, ifaceNum)
+	return nil
+}
+
+// DetachKernelDriver disconnects the kernel driver bound to an interface without
+// claiming it. The driver is reattached on Close.
+func (h *DeviceHandle) DetachKernelDriver(ctx context.Context, ifaceNum int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	if err := h.desc.DetachKernelDriver(ctx, ifaceNum); err != nil {
+		return err
+	}
+	h.detached[ifaceNum] = struct{}{}
+	return nil
+}
+
+// SetInterfaceAltSetting selects an alternate setting for a claimed interface.
+func (h *DeviceHandle) SetInterfaceAltSetting(ctx context.Context, ifaceNum, altSetting int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.SetInterfaceAlt(ifaceNum, altSetting)
+}
+
+// ActiveConfiguration returns the device's current bConfigurationValue.
+func (h *DeviceHandle) ActiveConfiguration(ctx context.Context) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return 0, ErrHandleClosed
+	}
+	return h.desc.ActiveConfig(ctx)
+}
+
+// SetConfiguration selects the active configuration by its bConfigurationValue.
+func (h *DeviceHandle) SetConfiguration(ctx context.Context, config int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.SetConfiguration(ctx, config)
+}
+
+// Reset performs a port reset of the device. The kernel re-enumerates it: the
+// handle stays usable if the descriptors are unchanged, otherwise Reset fails
+// and the caller must close the handle and reopen the device.
+func (h *DeviceHandle) Reset(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.ResetDevice(ctx)
+}
+
+// ClaimPort claims a 1-based downstream port of a hub so the kernel will not
+// bind drivers to whatever is attached to it. The handle must be a hub's.
+func (h *DeviceHandle) ClaimPort(ctx context.Context, port int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.ClaimPort(ctx, port)
+}
+
+// ReleasePort releases a 1-based port previously claimed with ClaimPort.
+func (h *DeviceHandle) ReleasePort(ctx context.Context, port int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.ReleasePort(ctx, port)
+}
+
+// ConnectInfo reports the kernel-assigned device number and whether the device
+// is operating at low speed.
+func (h *DeviceHandle) ConnectInfo(ctx context.Context) (ConnectInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ConnectInfo{}, ErrHandleClosed
+	}
+	devNum, lowSpeed, err := h.desc.ConnectInfo(ctx)
+	if err != nil {
+		return ConnectInfo{}, err
+	}
+	return ConnectInfo{DevNum: devNum, LowSpeed: lowSpeed}, nil
+}
+
+// HubPortInfo reports a hub's downstream port mapping. It fails unless the
+// handle is a hub's.
+func (h *DeviceHandle) HubPortInfo(ctx context.Context) (HubPortInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return HubPortInfo{}, ErrHandleClosed
+	}
+	numPorts, ports, err := h.desc.HubPortInfo(ctx)
+	if err != nil {
+		return HubPortInfo{}, err
+	}
+	return HubPortInfo{NumPorts: numPorts, Ports: ports}, nil
+}
+
+// DropPrivileges irreversibly restricts the handle to the interfaces whose bit
+// is set in allowedInterfacesMask. It may be reissued only to narrow the mask
+// further; pass ^uint32(0) to drop privileges while still allowing every
+// interface.
+func (h *DeviceHandle) DropPrivileges(ctx context.Context, allowedInterfacesMask uint32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.DropPrivileges(ctx, allowedInterfacesMask)
+}
+
+// KernelDriver returns the name of the kernel driver bound to an interface, or
+// "" if none is.
+func (h *DeviceHandle) KernelDriver(ctx context.Context, ifaceNum int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return "", ErrHandleClosed
+	}
+	return h.desc.Driver(ifaceNum)
+}
+
+// Capabilities returns the usbfs capability bitmask for the device.
+func (h *DeviceHandle) Capabilities(ctx context.Context) (uint32, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return 0, ErrHandleClosed
+	}
+	return h.desc.Capabilities(ctx)
+}
+
+// Speed returns the negotiated bus speed of the device.
+func (h *DeviceHandle) Speed(ctx context.Context) (Speed, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return SpeedUnknown, ErrHandleClosed
+	}
+	s, err := h.desc.Speed(ctx)
+	return Speed(s), err
+}
+
+// ControlTransfer performs a synchronous control transfer on endpoint zero and
+// returns the number of bytes transferred. The transfer is bounded by ctx's
+// deadline, if any; without a deadline it blocks until the transfer completes.
+func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
+	if err := h.checkOpen(); err != nil {
+		return 0, err
+	}
+	return h.desc.ControlTransfer(ctx, requestType, request, value, index, data)
+}
+
+// BulkTransfer performs a synchronous bulk transfer on the given endpoint and
+// returns the number of bytes transferred. The transfer is bounded by ctx's
+// deadline, if any; without a deadline it blocks until the transfer completes.
+func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
+	if err := h.checkOpen(); err != nil {
+		return 0, err
+	}
+	return h.desc.BulkTransfer(ctx, endpoint, usbfs.Direction(dir), data)
+}
+
+// InterruptTransfer performs a synchronous interrupt transfer on the given
+// endpoint and returns the number of bytes transferred. The transfer is bounded
+// by ctx's deadline, if any.
+func (h *DeviceHandle) InterruptTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
+	if err := h.checkOpen(); err != nil {
+		return 0, err
+	}
+	return h.desc.BulkTransfer(ctx, endpoint, usbfs.Direction(dir), data)
+}
+
+// checkOpen reports whether the handle is still open. Transfers use it so they
+// need not hold mu across the blocking ioctl; a Close racing a transfer surfaces
+// as a kernel error.
+func (h *DeviceHandle) checkOpen() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return nil
+}
+
+// ClearHalt clears a halt condition on a stalled endpoint.
+func (h *DeviceHandle) ClearHalt(ctx context.Context, endpoint int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.ClearHalt(ctx, endpoint)
+}
+
+// ResetEndpoint resets an endpoint's data toggle without issuing a device
+// request.
+func (h *DeviceHandle) ResetEndpoint(ctx context.Context, endpoint int) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return ErrHandleClosed
+	}
+	return h.desc.ResetEndpoint(ctx, endpoint)
+}
+
+// AllocDMABuffer allocates a length-byte transfer buffer of kernel memory. Where
+// the host controller supports it, the kernel transfers directly into such a
+// buffer rather than through an internal copy. Pass it as the data argument to
+// the transfer methods and release it with FreeDMABuffer; the garbage collector
+// will not.
+//
+// An error means the kernel cannot provide such memory. Fall back to an ordinary
+// make([]byte, length), which still works.
+func (h *DeviceHandle) AllocDMABuffer(length int) ([]byte, error) {
+	if err := h.checkOpen(); err != nil {
+		return nil, err
+	}
+	if length <= 0 {
+		return nil, errors.New("usb: DMA buffer length must be positive")
+	}
+	return h.desc.MmapBuffer(length)
+}
+
+// FreeDMABuffer releases a buffer obtained from AllocDMABuffer. Pass it exactly
+// as returned, not a sub-slice, and only once no transfer is using it. It may be
+// called after Close.
+func (h *DeviceHandle) FreeDMABuffer(b []byte) error {
+	return h.desc.MunmapBuffer(b)
+}
+
+// Close releases every interface the handle claimed, reattaches every kernel
+// driver it detached, and closes the device. It is idempotent and best-effort:
+// it continues past errors, always closes the device, and joins the errors.
+func (h *DeviceHandle) Close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+
+	// Reject new async submits; the Close below drains and completes the
+	// in-flight ones.
+	h.amu.Lock()
+	h.asyncClosed = true
+	h.amu.Unlock()
+
+	var errs []error
+	// Release before reattach so the kernel driver is free to rebind.
+	for ifaceNum := range h.claimed {
+		if err := h.desc.ReleaseInterface(context.Background(), ifaceNum); err != nil {
+			errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", ifaceNum, err))
+			continue
+		}
+		delete(h.claimed, ifaceNum)
+	}
+	for ifaceNum := range h.detached {
+		if err := h.desc.AttachKernelDriver(context.Background(), ifaceNum); err != nil {
+			errs = append(errs, fmt.Errorf("usb: failed to reattach kernel driver for interface %d: %w", ifaceNum, err))
+			continue
+		}
+		delete(h.detached, ifaceNum)
+	}
+	if err := h.desc.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
+	}
+	return errors.Join(errs...)
+}

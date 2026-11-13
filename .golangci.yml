@@ -1,0 +1,11 @@
+version: "2"
+
+# The standard linter set (errcheck, govet, ineffassign, staticcheck, unused).
+# The codebase is kept clean against these; CI runs `golangci-lint run`.
+linters:
+  default: standard
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
