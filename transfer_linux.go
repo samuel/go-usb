@@ -2,12 +2,20 @@ package usb
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"samuelks.com/usb/internal/usbfs"
 )
+
+// controlSetupSize is the size of a control transfer's setup packet, which
+// leads a control URB's buffer.
+const controlSetupSize = 8
+
+// reqGetConfiguration is the standard GET_CONFIGURATION request (bRequest).
+const reqGetConfiguration = 0x08
 
 // completer receives a reaped URB. It is implemented by Transfer and
 // IsoTransfer.
@@ -44,12 +52,18 @@ func (t *baseTransfer) Status() TransferStatus {
 // request is issued; the transfer then completes with TransferCancelled and Done
 // is closed. Cancelling a completed transfer does nothing.
 func (t *baseTransfer) Cancel() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.completed || t.urb == nil {
-		return nil
+	err := t.handle.useFD(func() error {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.completed || t.urb == nil {
+			return nil
+		}
+		return t.handle.desc.DiscardURB(t.urb)
+	})
+	if errors.Is(err, ErrHandleClosed) {
+		return nil // Close has already completed the transfer
 	}
-	return t.handle.desc.DiscardURB(t.urb)
+	return err
 }
 
 // waitDone blocks until the transfer completes, returning its error. If ctx is
@@ -109,6 +123,12 @@ func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberO
 	if err := checkTransferLength(len(buf)); err != nil {
 		return nil, err
 	}
+	return h.submitBuffer(urbType, addr, numberOfPackets, buf)
+}
+
+// submitBuffer builds a URB of urbType for the validated endpoint address over
+// buf and registers it.
+func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, numberOfPackets int32, buf []byte) (*Transfer, error) {
 	var bufPtr uintptr
 	if len(buf) != 0 {
 		bufPtr = uintptr(unsafe.Pointer(&buf[0]))

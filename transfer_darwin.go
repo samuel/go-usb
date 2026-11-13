@@ -12,7 +12,7 @@ import (
 // Wait, or select on Done and read Result.
 type Transfer struct {
 	h        *DeviceHandle
-	iface    *iokit.Interface
+	iface    *iokit.Interface // nil for a control transfer
 	endpoint uint8
 	buf      []byte             // kept alive while in flight; IN data lands here
 	isStream bool               // submitted by SubmitBulkStream
@@ -31,6 +31,9 @@ type Transfer struct {
 func (t *Transfer) owner() *iokit.Interface { return t.iface }
 
 func (t *Transfer) abort() error {
+	if t.iface == nil {
+		return t.h.idev.AbortControl()
+	}
 	if t.isStream {
 		return t.iface.AbortStreams(t.endpoint, t.streamID)
 	}
@@ -180,6 +183,16 @@ func (t *Transfer) Cancel() error {
 		return nil
 	}
 	return t.abort()
+}
+
+// syncWait waits for a transfer issued by a synchronous call. An IOKit
+// timeout, set from the ctx deadline, reports as the deadline itself.
+func (t *Transfer) syncWait(ctx context.Context) (int, error) {
+	n, err := t.Wait(ctx)
+	if t.Status() == TransferTimedOut {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
 }
 
 // Wait blocks until the transfer completes and returns its result. If ctx is

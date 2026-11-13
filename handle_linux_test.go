@@ -2,10 +2,12 @@ package usb
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -29,9 +31,20 @@ type fakeDevice struct {
 	connectDevNum   uint32
 	connectLowSpeed bool
 	hubPorts        []byte
-	// controlFn, if set, services ControlTransfer calls, for feeding canned
-	// descriptor responses; otherwise ControlTransfer just returns len(data).
+	// controlFn, if set, services control URBs, for feeding canned descriptor
+	// responses; otherwise a control URB completes with its full length. An
+	// error completes the URB with that errno, or -EPIPE (a stall).
 	controlFn func(requestType, request byte, value, index uint16, data []byte) (int, error)
+
+	// h is the handle under test, set by newTestHandle, so SubmitURB can find
+	// the submitting Transfer's buffer. SubmitURB runs with h.amu held.
+	h *DeviceHandle
+	// autoComplete completes every bulk or interrupt URB with its full length,
+	// on another goroutine as the real poller would.
+	autoComplete bool
+	// pmu guards pending, the URBs submitted and not yet completed.
+	pmu     sync.Mutex
+	pending map[*usbfs.URB]bool
 
 	// async state
 	onComplete func(*usbfs.URB)
@@ -79,7 +92,40 @@ func (f *fakeDevice) SubmitURB(u *usbfs.URB) error {
 		return f.submitErr
 	}
 	f.submitted = append(f.submitted, u)
+	f.pmu.Lock()
+	if f.pending == nil {
+		f.pending = map[*usbfs.URB]bool{}
+	}
+	f.pending[u] = true
+	f.pmu.Unlock()
+	switch {
+	case u.Type == usbfs.URBTypeControl:
+		status, n := f.serviceControl(u)
+		go f.complete(u, status, n)
+	case f.autoComplete && (u.Type == usbfs.URBTypeBulk || u.Type == usbfs.URBTypeInterrupt):
+		go f.complete(u, 0, u.BufferLength)
+	}
 	return nil
+}
+
+// serviceControl runs a control URB through controlFn, returning the URB
+// status and data-stage length.
+func (f *fakeDevice) serviceControl(u *usbfs.URB) (status, n int32) {
+	// The caller, register, holds h.amu, so the map is safe to read.
+	buf := f.h.transfers[u.UserContext].(*Transfer).buf
+	setup, data := buf[:controlSetupSize], buf[controlSetupSize:]
+	if f.controlFn == nil {
+		return 0, int32(len(data))
+	}
+	got, err := f.controlFn(setup[0], setup[1],
+		binary.LittleEndian.Uint16(setup[2:]), binary.LittleEndian.Uint16(setup[4:]), data)
+	if err != nil {
+		if errno, ok := errors.AsType[unix.Errno](err); ok {
+			return -int32(errno), 0
+		}
+		return -int32(unix.EPIPE), 0
+	}
+	return 0, int32(got)
 }
 
 func (f *fakeDevice) DiscardURB(u *usbfs.URB) error {
@@ -114,6 +160,9 @@ func (f *fakeDevice) MunmapBuffer(b []byte) error {
 // complete simulates the poller reaping a submitted URB, setting the result
 // fields and invoking the registered completion callback.
 func (f *fakeDevice) complete(u *usbfs.URB, status, actualLen int32) {
+	f.pmu.Lock()
+	delete(f.pending, u)
+	f.pmu.Unlock()
 	u.Status = status
 	u.ActualLength = actualLen
 	if f.onComplete != nil {
@@ -123,7 +172,21 @@ func (f *fakeDevice) complete(u *usbfs.URB, status, actualLen int32) {
 
 func (f *fakeDevice) record(s string) { f.ops = append(f.ops, s) }
 
-func (f *fakeDevice) Close() error { f.record("close"); return f.closeErr }
+// Close completes every pending URB with -ECONNRESET, as the real DeviceDesc
+// does once the kernel has released them.
+func (f *fakeDevice) Close() error {
+	f.record("close")
+	f.pmu.Lock()
+	pending := make([]*usbfs.URB, 0, len(f.pending))
+	for u := range f.pending {
+		pending = append(pending, u)
+	}
+	f.pmu.Unlock()
+	for _, u := range pending {
+		f.complete(u, -int32(unix.ECONNRESET), 0)
+	}
+	return f.closeErr
+}
 
 func (f *fakeDevice) ClaimInterface(_ context.Context, n int) error {
 	f.record(fmt.Sprintf("claim:%d", n))
@@ -190,11 +253,6 @@ func (f *fakeDevice) SetConfiguration(_ context.Context, c int) error {
 	return nil
 }
 
-func (f *fakeDevice) ActiveConfig(_ context.Context) (int, error) {
-	f.record("activeconfig")
-	return 1, nil
-}
-
 func (f *fakeDevice) Driver(ifno int) (string, error) {
 	f.record(fmt.Sprintf("driver:%d", ifno))
 	return f.driver, f.driverErr
@@ -210,19 +268,6 @@ func (f *fakeDevice) Speed(_ context.Context) (usbfs.USBFSSpeed, error) {
 	return f.speed, nil
 }
 
-func (f *fakeDevice) ControlTransfer(_ context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
-	f.record("control")
-	if f.controlFn != nil {
-		return f.controlFn(requestType, request, value, index, data)
-	}
-	return len(data), nil
-}
-
-func (f *fakeDevice) BulkTransfer(_ context.Context, ep int, dir usbfs.Direction, data []byte) (int, error) {
-	f.record(fmt.Sprintf("bulk:%d:%d", ep, dir))
-	return len(data), nil
-}
-
 func (f *fakeDevice) ClearHalt(_ context.Context, ep int) error {
 	f.record(fmt.Sprintf("clearhalt:%d", ep))
 	return nil
@@ -234,13 +279,17 @@ func (f *fakeDevice) ResetEndpoint(_ context.Context, ep int) error {
 }
 
 func newTestHandle(desc usbDevice, autoDetach bool) *DeviceHandle {
-	return &DeviceHandle{
+	h := &DeviceHandle{
 		desc:       desc,
 		autoDetach: autoDetach,
 		claimed:    map[int]struct{}{},
 		detached:   map[int]struct{}{},
 		transfers:  map[uintptr]completer{},
 	}
+	if f, ok := desc.(*fakeDevice); ok {
+		f.h = h
+	}
+	return h
 }
 
 func containsOp(ops []string, want string) bool {
@@ -465,16 +514,17 @@ func TestUseAfterClose(t *testing.T) {
 }
 
 func TestTransfersAndEndpointOps(t *testing.T) {
-	fake := &fakeDevice{}
+	fake := &fakeDevice{autoComplete: true}
 	h := newTestHandle(fake, false)
 	ctx := context.Background()
 
-	// Interrupt transfers go through the same kernel ioctl as bulk.
-	if _, err := h.InterruptTransfer(ctx, 0x81, DirectionIn, make([]byte, 8)); err != nil {
-		t.Fatal(err)
+	// Interrupt transfers submit a bulk URB, which the kernel turns into an
+	// interrupt URB on an interrupt endpoint.
+	if n, err := h.InterruptTransfer(ctx, 0x81, DirectionIn, make([]byte, 8)); err != nil || n != 8 {
+		t.Fatalf("InterruptTransfer = (%d, %v), want (8, nil)", n, err)
 	}
-	if !containsOp(fake.ops, "bulk:129:128") { // "bulk:<ep>:<dir>", ep 0x81 IN
-		t.Errorf("InterruptTransfer should use the bulk ioctl, ops=%v", fake.ops)
+	if len(fake.submitted) != 1 || fake.submitted[0].Type != usbfs.URBTypeBulk || fake.submitted[0].Endpoint != 0x81 {
+		t.Errorf("InterruptTransfer should submit a bulk URB on 0x81, submitted=%v", fake.submitted)
 	}
 	if err := h.ClearHalt(ctx, 0x81); err != nil {
 		t.Fatal(err)

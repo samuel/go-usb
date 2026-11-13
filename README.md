@@ -77,11 +77,10 @@ Still open: typed `errno` errors.
   special permissions. Device I/O uses IOUSBLib's CFPlugIn interfaces; opening a
   device for control transfers usually works, but **claiming an interface** (for
   bulk/interrupt) requires that interface not be owned exclusively by a macOS
-  kernel driver, otherwise it fails with an exclusive-access error. The macOS
-  *synchronous* transfers are serialized (IOUSBLib is not thread-safe) and do not
-  yet honor a context deadline once the IOKit call begins; *asynchronous*
-  bulk/interrupt transfers (`SubmitBulk`/`SubmitInterrupt`) run completions on a
-  dedicated CFRunLoop thread and do support `Wait(ctx)`/`Cancel`. **Isochronous
+  kernel driver, otherwise it fails with an exclusive-access error. Transfers,
+  synchronous and asynchronous, complete on a dedicated CFRunLoop thread and
+  honor `ctx` cancellation and deadlines; IOUSBLib calls are serialized, but no
+  transfer holds the handle while it waits, so IN and OUT run concurrently. **Isochronous
   transfers (`SubmitIso`) and bulk streams (`AllocStreams`/`SubmitBulkStream`) are
   implemented (via `IOUSBInterfaceInterface650`, macOS 10.9+) but have not been run
   against real hardware** — no claimable iso/stream device was available — so treat
@@ -148,8 +147,9 @@ if err := h.ClaimInterface(ctx, 0); err != nil {
     log.Fatal(err)
 }
 
-// Bulk-read from endpoint 1 IN. Transfers take their timeout from the context
-// deadline; with no deadline they block until the transfer completes.
+// Bulk-read from endpoint 1 IN. Transfers end when the context is cancelled or
+// its deadline passes, returning ctx.Err(), and when the handle is closed; with
+// neither they block until the transfer completes.
 tctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 defer cancel()
 buf := make([]byte, 64)

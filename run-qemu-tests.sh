@@ -113,9 +113,10 @@ for s in $SCENARIOS; do
 	case "$s" in
 	hid)
 		# Foundation (enumerate/open/control/strings — any device) plus the HID
-		# tests: kernel-driver detach/attach, async interrupt-IN, async cancel.
+		# tests: kernel-driver detach/attach, async interrupt-IN, async cancel,
+		# sync interrupt-IN deadline and Close.
 		run hid \
-			'^(TestEnumerateTopology|TestOpenAndQuery|TestControlGetDescriptor|TestStringDescriptors|TestDetachAttachKernelDriver|TestInterruptTransfer|TestAsyncCancel)$' \
+			'^(TestEnumerateTopology|TestOpenAndQuery|TestControlGetDescriptor|TestStringDescriptors|TestDetachAttachKernelDriver|TestInterruptTransfer|TestAsyncCancel|TestSyncInterruptDeadlineAndClose)$' \
 			-qemu.device qemu-xhci,id=xhci \
 			-qemu.device usb-kbd,bus=xhci.0
 		;;

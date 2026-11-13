@@ -47,6 +47,7 @@ func TestABIGolden(t *testing.T) {
 		"ResetDevice":                  vtResetDevice,
 		"CreateInterfaceIterator":      vtCreateInterfaceIterator,
 		"DeviceRequestAsyncTO":         vtDeviceRequestAsyncTO,
+		"USBDeviceAbortPipeZero":       vtUSBDeviceAbortPipeZero,
 	})
 	checkGolden(t, "InterfaceVtable", goldenInterfaceVtable, map[string]int{
 		"CreateInterfaceAsyncEventSource": vtCreateInterfaceAsyncEventSource,

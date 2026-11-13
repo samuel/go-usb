@@ -80,7 +80,8 @@ func TestManufacturerString(t *testing.T) {
 		return copy(data, stringDescBytes(want)), nil
 	}}
 	dev := &Device{Descriptor: &Descriptor{Device: &DeviceDescriptor{ManufacturerIndex: 1}}}
-	h := &DeviceHandle{dev: dev, desc: fake, claimed: map[int]struct{}{}, detached: map[int]struct{}{}}
+	h := newTestHandle(fake, false)
+	h.dev = dev
 	got, err := h.ManufacturerString(context.Background())
 	if err != nil {
 		t.Fatal(err)

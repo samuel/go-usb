@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,6 +106,9 @@ func (h *DeviceHandle) Close() error {
 	}
 	h.closed = true
 	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
+	// Control transfers belong to no interface; drain them while the run loop
+	// still delivers their completions.
+	h.drain(h.inflightOwnedBy(func(in *iokit.Interface) bool { return in == nil }), func() {})
 	// Closing the device also stops the run loop.
 	if err := h.idev.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
@@ -124,17 +128,39 @@ func (h *DeviceHandle) releaseInterfaces(nums []int) []error {
 	for _, n := range nums {
 		owned[h.ifaces[n]] = true
 	}
-	var victims []asyncTransfer
+	var errs []error
+	h.drain(h.inflightOwnedBy(func(in *iokit.Interface) bool { return owned[in] }), func() {
+		for _, n := range nums {
+			if err := h.ifaces[n].Close(); err != nil {
+				errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", n, err))
+			}
+			delete(h.ifaces, n)
+		}
+	})
+	return errs
+}
+
+// inflightOwnedBy returns the in-flight transfers whose owning interface, nil
+// for a control transfer, satisfies match.
+func (h *DeviceHandle) inflightOwnedBy(match func(*iokit.Interface) bool) []asyncTransfer {
 	h.amu.Lock()
+	defer h.amu.Unlock()
+	var ts []asyncTransfer
 	for t := range h.inflight {
-		if owned[t.owner()] {
-			victims = append(victims, t)
+		if match(t.owner()) {
+			ts = append(ts, t)
 		}
 	}
-	h.amu.Unlock()
+	return ts
+}
 
+// drain aborts victims and waits up to drainTimeout for their completions,
+// then runs release, which ends whatever I/O is still pending (closing the
+// interfaces), and force-completes the stragglers. The caller holds h.mu and
+// the run loop must still be running.
+func (h *DeviceHandle) drain(victims []asyncTransfer, release func()) {
 	for _, t := range victims {
-		_ = t.abort() // best effort; closing the interface aborts its I/O anyway
+		_ = t.abort() // best effort; release ends the I/O anyway
 	}
 	timer := time.NewTimer(drainTimeout)
 	defer timer.Stop()
@@ -146,75 +172,89 @@ wait:
 			break wait
 		}
 	}
-
-	var errs []error
-	for _, n := range nums {
-		if err := h.ifaces[n].Close(); err != nil {
-			errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", n, err))
-		}
-		delete(h.ifaces, n)
-	}
+	release()
 	for _, t := range victims {
 		t.failOnClose() // a no-op for a transfer that already completed
 	}
-	return errs
 }
 
-// claimed reports whether in is still a claimed interface of an open handle.
-// The caller holds h.mu.
+// claimed reports whether in is still a claimed interface of an open handle,
+// or, for a nil in (a control transfer), whether the handle is open. The
+// caller holds h.mu.
 func (h *DeviceHandle) claimed(in *iokit.Interface) bool {
+	if in == nil {
+		return !h.closed
+	}
 	return !h.closed && h.ifaces[in.Number()] == in
 }
 
 // ControlTransfer performs a synchronous control transfer on endpoint zero and
-// returns the number of bytes transferred. ctx is checked before the transfer
-// begins but cannot interrupt it.
+// returns the number of bytes transferred. IOKit's own timeouts come from the
+// ctx deadline, and cancelling ctx aborts the transfer; either way it returns
+// ctx.Err() once IOKit is done with data. Close also ends it. The handle lock
+// is not held while it waits, so other operations proceed meanwhile.
 func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if len(data) > maxControlData {
+		return 0, fmt.Errorf("usb: control data length %d exceeds wLength max %d", len(data), maxControlData)
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return 0, ErrHandleClosed
 	}
-	return h.idev.Control(requestType, request, value, index, data)
+	t := &Transfer{h: h, buf: data, done: make(chan struct{})}
+	h.amu.Lock()
+	h.inflight[t] = struct{}{}
+	h.amu.Unlock()
+	var err error
+	t.cid, err = h.idev.SubmitControl(requestType, request, value, index, data, ctxTimeoutMs(ctx),
+		func(result uint32, n int) { t.complete(result, n) })
+	if err != nil {
+		h.amu.Lock()
+		delete(h.inflight, t)
+		h.amu.Unlock()
+		h.mu.Unlock()
+		return 0, err
+	}
+	h.mu.Unlock()
+	return t.syncWait(ctx)
 }
 
 // BulkTransfer performs a synchronous bulk transfer on the given endpoint of a
-// claimed interface and returns the number of bytes transferred. ctx is checked
-// before the transfer begins but cannot interrupt it.
+// claimed interface and returns the number of bytes transferred. It is an
+// asynchronous transfer awaited without the handle lock, so IN and OUT
+// transfers run concurrently. Cancelling ctx, or its deadline passing, aborts
+// the endpoint's pipe and returns ctx.Err() once IOKit is done with data.
+// Close also ends it.
 func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	addr, err := endpointAddress(endpoint, dir)
+	t, err := h.submitAsync(endpoint, dir, data)
 	if err != nil {
 		return 0, err
 	}
-	if err := checkTransferLength(len(data)); err != nil {
-		return 0, err
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return 0, ErrHandleClosed
-	}
-	in, err := h.ifaceForEndpoint(addr)
-	if err != nil {
-		return 0, err
-	}
-	if dir == DirectionIn {
-		return in.Read(addr, data)
-	}
-	return in.Write(addr, data)
+	return t.syncWait(ctx)
 }
 
 // InterruptTransfer performs a synchronous interrupt transfer on the given
-// endpoint of a claimed interface and returns the number of bytes transferred.
-// ctx is checked before the transfer begins but cannot interrupt it.
+// endpoint of a claimed interface and returns the number of bytes transferred,
+// with the same cancellation behavior as BulkTransfer.
 func (h *DeviceHandle) InterruptTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
 	return h.BulkTransfer(ctx, endpoint, dir, data)
+}
+
+// ctxTimeoutMs returns the milliseconds until ctx's deadline, clamped to
+// [1, MaxUint32], or 0, which IOKit reads as no timeout, when ctx has none.
+func ctxTimeoutMs(ctx context.Context) uint32 {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return uint32(min(max(time.Until(deadline).Milliseconds(), 1), math.MaxUint32))
 }
 
 // ClaimInterface opens an interface so its endpoints can be used. It fails when a

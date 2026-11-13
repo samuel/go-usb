@@ -83,6 +83,10 @@ func statusError(status TransferStatus) error {
 	}
 }
 
+// maxControlData is the largest data stage a control transfer can carry: its
+// length travels in the 16-bit wLength field.
+const maxControlData = 0xFFFF
+
 // maxTransferLength is the largest buffer an asynchronous transfer accepts. The
 // kernel and IOKit carry transfer lengths as 32-bit integers.
 const maxTransferLength = math.MaxInt32

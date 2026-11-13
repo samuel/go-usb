@@ -82,11 +82,14 @@ const (
 	// synchronous DeviceRequest variants: they return kIOUSBTransactionTimeout
 	// even as data moves on the bus.
 	vtDeviceRequestAsyncTO = 31
+
+	// vtUSBDeviceAbortPipeZero aborts the transfers queued on endpoint zero.
+	vtUSBDeviceAbortPipeZero = 33
 )
 
-// controlTimeoutMs bounds a control transfer through the request's no-data and
-// completion timeouts. Register operations complete in microseconds, so this only
-// guards against a wedged device.
+// controlTimeoutMs bounds a Control call through the request's no-data and
+// completion timeouts. Register operations complete in microseconds, so this
+// only guards against a wedged device.
 const controlTimeoutMs = 1000
 
 // maxControlLength is the largest data stage a control transfer can carry: its
@@ -327,23 +330,25 @@ func (d *Device) startAsync() error {
 	return d.asyncErr
 }
 
-// Control performs a control transfer on endpoint zero and returns the number of
-// bytes transferred. data is the optional data stage buffer, and its length is
-// the request's wLength.
-func (d *Device) Control(requestType, request byte, value, index uint16, data []byte) (int, error) {
+// SubmitControl queues an asynchronous control transfer on endpoint zero. data
+// is the optional data stage buffer, and its length is the request's wLength.
+// timeoutMs bounds both the wait for data and the whole request; 0 means no
+// timeout. done runs on the run-loop thread with the IOReturn and the bytes
+// transferred.
+func (d *Device) SubmitControl(requestType, request byte, value, index uint16, data []byte, timeoutMs uint32, done func(result uint32, n int)) (CompletionID, error) {
 	if len(data) > maxControlLength {
 		return 0, fmt.Errorf("iokit: control data length %d exceeds wLength max %d", len(data), maxControlLength)
 	}
-	// The transfer is issued asynchronously and awaited on the run loop.
+	// The transfer completes on the run loop.
 	if err := d.startAsync(); err != nil {
 		return 0, err
 	}
 
 	// IOKit holds the request block and data buffer by raw address until the
-	// completion fires, while this goroutine is parked and its stack may move.
-	// Registering cr.complete stores cr in the global registry, so cr, and
-	// through cr.data the caller's buffer, live on the heap, where
-	// assume-no-moving-gc keeps them in place. No runtime.Pinner is needed.
+	// completion fires. Registering cr.complete stores cr in the global
+	// registry, so cr, and through cr.data the caller's buffer, live on the
+	// heap, where assume-no-moving-gc keeps them in place. No runtime.Pinner is
+	// needed.
 	cr := &controlRequest{
 		req: ioUSBDevRequestTO{
 			bmRequestType:     requestType,
@@ -351,26 +356,51 @@ func (d *Device) Control(requestType, request byte, value, index uint16, data []
 			wValue:            value,
 			wIndex:            index,
 			wLength:           uint16(len(data)),
-			noDataTimeout:     controlTimeoutMs,
-			completionTimeout: controlTimeoutMs,
+			noDataTimeout:     timeoutMs,
+			completionTimeout: timeoutMs,
 		},
 		data: data,
-		done: make(chan controlResult, 1),
+		done: done,
 	}
 	if len(data) != 0 {
 		cr.req.pData = uintptr(unsafe.Pointer(&data[0]))
 	}
 	id := registerCompletion(cr.complete)
 
-	// DeviceRequestAsyncTO(self, req, callback, refCon). The completion fires on
-	// the run-loop thread with the status and bytes transferred.
+	// DeviceRequestAsyncTO(self, req, callback, refCon).
 	kr := callIface(d.dev, vtDeviceRequestAsyncTO, uintptr(unsafe.Pointer(&cr.req)), asyncCallbackFunc(), uintptr(id))
+	runtime.KeepAlive(cr)
 	if kr != kernSuccess {
 		unregisterCompletion(id)
 		return 0, fmt.Errorf("iokit: DeviceRequestAsyncTO failed: %w", ioReturnError(kr))
 	}
-	res := <-cr.done
-	runtime.KeepAlive(cr)
+	return id, nil
+}
+
+// AbortControl aborts every control transfer queued on endpoint zero. Each
+// completes with kIOReturnAborted.
+func (d *Device) AbortControl() error {
+	if kr := callIface(d.dev, vtUSBDeviceAbortPipeZero); kr != kernSuccess {
+		return fmt.Errorf("iokit: USBDeviceAbortPipeZero failed: %w", ioReturnError(kr))
+	}
+	return nil
+}
+
+// Control performs a control transfer on endpoint zero, bounded by
+// controlTimeoutMs, and returns the number of bytes transferred. It blocks the
+// calling goroutine; the usb package uses SubmitControl instead so it can wait
+// without holding its handle lock.
+func (d *Device) Control(requestType, request byte, value, index uint16, data []byte) (int, error) {
+	type result struct {
+		status uint32
+		n      int
+	}
+	ch := make(chan result, 1)
+	if _, err := d.SubmitControl(requestType, request, value, index, data, controlTimeoutMs,
+		func(status uint32, n int) { ch <- result{status, n} }); err != nil {
+		return 0, err
+	}
+	res := <-ch
 	if res.status != uint32(kernSuccess) {
 		return 0, fmt.Errorf("iokit: DeviceRequest failed: %w", ioReturnError(int32(res.status)))
 	}
@@ -381,15 +411,10 @@ func (d *Device) Control(requestType, request byte, value, index uint16, data []
 type controlRequest struct {
 	req  ioUSBDevRequestTO
 	data []byte // the data stage buffer req.pData points into
-	done chan controlResult
+	done func(result uint32, n int)
 }
 
-type controlResult struct {
-	status uint32
-	n      int
-}
-
-func (cr *controlRequest) complete(status uint32, n int) { cr.done <- controlResult{status, n} }
+func (cr *controlRequest) complete(status uint32, n int) { cr.done(status, n) }
 
 // GetConfiguration returns the device's current bConfigurationValue.
 func (d *Device) GetConfiguration() (uint8, error) {

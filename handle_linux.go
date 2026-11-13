@@ -2,6 +2,7 @@ package usb
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -20,7 +21,6 @@ type usbDevice interface {
 	DetachKernelDriver(ctx context.Context, ifaceNum int) error
 	SetInterfaceAlt(iface, altsetting int) error
 	SetConfiguration(ctx context.Context, config int) error
-	ActiveConfig(ctx context.Context) (int, error)
 	ResetDevice(ctx context.Context) error
 	ClaimPort(ctx context.Context, port int) error
 	ReleasePort(ctx context.Context, port int) error
@@ -30,8 +30,6 @@ type usbDevice interface {
 	Driver(ifno int) (string, error)
 	Capabilities(ctx context.Context) (uint32, error)
 	Speed(ctx context.Context) (usbfs.USBFSSpeed, error)
-	ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error)
-	BulkTransfer(ctx context.Context, ep int, dir usbfs.Direction, data []byte) (int, error)
 	ClearHalt(ctx context.Context, endpoint int) error
 	ResetEndpoint(ctx context.Context, endpoint int) error
 	StartAsync(onComplete func(*usbfs.URB)) error
@@ -80,7 +78,9 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 // DeviceHandle is an open handle to a USB device, through which transfers and
 // configuration operations are performed. It is safe for concurrent use:
 // control-plane operations are serialized, while transfers may run concurrently,
-// for example simultaneous IN and OUT on different endpoints.
+// for example simultaneous IN and OUT on different endpoints. Every transfer,
+// synchronous ones included, runs on the URB engine, so each honors ctx
+// cancellation and is completed by Close.
 type DeviceHandle struct {
 	dev        *Device
 	desc       usbDevice
@@ -90,6 +90,14 @@ type DeviceHandle struct {
 	claimed  map[int]struct{} // interfaces to release on Close
 	detached map[int]struct{} // interfaces whose driver to reattach on Close
 	closed   bool
+
+	// fdMu counts the device fd's users that run outside mu (Cancel, stream
+	// and DMA buffer setup). Each holds a read lock across its ioctl; Close
+	// takes the write lock before closing the fd, so no ioctl can reach a
+	// closed, possibly reused, fd number. Lock order: fdMu before a transfer's
+	// mutex.
+	fdMu     sync.RWMutex
+	fdClosed bool
 
 	// amu guards the async transfer state. It is distinct from mu so the
 	// completion callback never contends with Close.
@@ -216,12 +224,11 @@ func (h *DeviceHandle) SetInterfaceAltSetting(ctx context.Context, ifaceNum, alt
 
 // ActiveConfiguration returns the device's current bConfigurationValue.
 func (h *DeviceHandle) ActiveConfiguration(ctx context.Context) (int, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return 0, ErrHandleClosed
+	var cfg [1]byte
+	if _, err := h.ControlTransfer(ctx, reqDirIn, reqGetConfiguration, 0, 0, cfg[:]); err != nil {
+		return 0, err
 	}
-	return h.desc.ActiveConfig(ctx)
+	return int(cfg[0]), nil
 }
 
 // SetConfiguration selects the active configuration by its bConfigurationValue.
@@ -346,49 +353,73 @@ func (h *DeviceHandle) Speed(ctx context.Context) (Speed, error) {
 }
 
 // ControlTransfer performs a synchronous control transfer on endpoint zero and
-// returns the number of bytes transferred. The transfer is bounded by ctx's
-// deadline, if any; without a deadline it blocks until the transfer completes.
+// returns the number of bytes transferred. It runs on the URB engine, so it
+// ends early when ctx is cancelled or its deadline passes, returning
+// ctx.Err() once the kernel is done with data, and when the handle is closed.
+// Without a deadline it otherwise blocks until the transfer completes.
 func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
-	if err := h.checkOpen(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return h.desc.ControlTransfer(ctx, requestType, request, value, index, data)
-}
-
-// BulkTransfer performs a synchronous bulk transfer on the given endpoint and
-// returns the number of bytes transferred. The transfer is bounded by ctx's
-// deadline, if any; without a deadline it blocks until the transfer completes.
-func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
-	if err := h.checkOpen(); err != nil {
-		return 0, err
+	if len(data) > maxControlData {
+		return 0, fmt.Errorf("usb: control data length %d exceeds wLength max %d", len(data), maxControlData)
 	}
-	addr, err := endpointAddress(endpoint, dir)
+	// A control URB's buffer is the 8-byte setup packet followed by the data
+	// stage; the kernel reports the data stage's length alone.
+	buf := make([]byte, controlSetupSize+len(data))
+	buf[0], buf[1] = requestType, request
+	binary.LittleEndian.PutUint16(buf[2:], value)
+	binary.LittleEndian.PutUint16(buf[4:], index)
+	binary.LittleEndian.PutUint16(buf[6:], uint16(len(data)))
+	in := requestType&reqDirIn != 0
+	if !in {
+		copy(buf[controlSetupSize:], data)
+	}
+	t, err := h.submitBuffer(usbfs.URBTypeControl, 0, 0, buf)
 	if err != nil {
 		return 0, err
 	}
-	if err := checkTransferLength(len(data)); err != nil {
+	n, err := t.Wait(ctx)
+	if in {
+		copy(data, buf[controlSetupSize:controlSetupSize+n])
+	}
+	return n, err
+}
+
+// BulkTransfer performs a synchronous bulk transfer on the given endpoint and
+// returns the number of bytes transferred. It runs on the URB engine, so it
+// ends early when ctx is cancelled or its deadline passes, returning ctx.Err()
+// once the kernel is done with data, and when the handle is closed. Without a
+// deadline it otherwise blocks until the transfer completes.
+func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return h.desc.BulkTransfer(ctx, int(addr), usbfs.Direction(dir), data)
+	// A bulk URB on an interrupt endpoint is submitted by the kernel as an
+	// interrupt URB, so this serves InterruptTransfer too, as USBDEVFS_BULK did.
+	t, err := h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, data)
+	if err != nil {
+		return 0, err
+	}
+	return t.Wait(ctx)
 }
 
 // InterruptTransfer performs a synchronous interrupt transfer on the given
-// endpoint and returns the number of bytes transferred. The transfer is bounded
-// by ctx's deadline, if any.
+// endpoint and returns the number of bytes transferred, with the same
+// cancellation behavior as BulkTransfer.
 func (h *DeviceHandle) InterruptTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
 	return h.BulkTransfer(ctx, endpoint, dir, data)
 }
 
-// checkOpen reports whether the handle is still open. Transfers use it so they
-// need not hold mu across the blocking ioctl; a Close racing a transfer surfaces
-// as a kernel error.
-func (h *DeviceHandle) checkOpen() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
+// useFD runs fn, which issues an ioctl on the device fd outside mu, under a
+// read lock on fdMu. It returns ErrHandleClosed once Close has closed the fd.
+func (h *DeviceHandle) useFD(fn func() error) error {
+	h.fdMu.RLock()
+	defer h.fdMu.RUnlock()
+	if h.fdClosed {
 		return ErrHandleClosed
 	}
-	return nil
+	return fn()
 }
 
 // ClearHalt clears a halt condition on a stalled endpoint.
@@ -421,13 +452,16 @@ func (h *DeviceHandle) ResetEndpoint(ctx context.Context, endpoint int) error {
 // An error means the kernel cannot provide such memory. Fall back to an ordinary
 // make([]byte, length), which still works.
 func (h *DeviceHandle) AllocDMABuffer(length int) ([]byte, error) {
-	if err := h.checkOpen(); err != nil {
-		return nil, err
-	}
 	if length <= 0 {
 		return nil, errors.New("usb: DMA buffer length must be positive")
 	}
-	return h.desc.MmapBuffer(length)
+	var b []byte
+	err := h.useFD(func() error {
+		var err error
+		b, err = h.desc.MmapBuffer(length)
+		return err
+	})
+	return b, err
 }
 
 // FreeDMABuffer releases a buffer obtained from AllocDMABuffer. Pass it exactly
@@ -470,7 +504,14 @@ func (h *DeviceHandle) Close() error {
 		}
 		delete(h.detached, ifaceNum)
 	}
-	if err := h.desc.Close(); err != nil {
+	// Wait for the fd's users outside mu, such as a Cancel issuing
+	// DISCARDURB, and keep new ones out before the fd number can be reused.
+	// Closing the device also completes every transfer still in flight.
+	h.fdMu.Lock()
+	h.fdClosed = true
+	err := h.desc.Close()
+	h.fdMu.Unlock()
+	if err != nil {
 		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
 	}
 	return errors.Join(errs...)

@@ -35,6 +35,7 @@ int main(void) {
 	VT(IOUSBDeviceInterface500, ResetDevice);
 	VT(IOUSBDeviceInterface500, CreateInterfaceIterator);
 	VT(IOUSBDeviceInterface500, DeviceRequestAsyncTO);
+	VT(IOUSBDeviceInterface500, USBDeviceAbortPipeZero);
 	printf("}\n\n");
 
 	printf("// goldenInterfaceVtable holds IOUSBInterfaceInterface650 method indices.\n");

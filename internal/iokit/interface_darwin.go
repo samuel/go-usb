@@ -21,8 +21,8 @@ const (
 	vtResetPipe                       = 29
 	vtClearPipeStall                  = 30
 	vtClearPipeStallBothEnds          = 45
-	vtReadPipe                        = 31
-	vtWritePipe                       = 32
+	vtReadPipe                        = 31 //nolint:unused // pinned by the ABI golden test; transfers use the async variants
+	vtWritePipe                       = 32 //nolint:unused // pinned by the ABI golden test; transfers use the async variants
 	vtReadPipeAsync                   = 33
 	vtWritePipeAsync                  = 34
 	vtReadIsochPipeAsync              = 35
@@ -188,45 +188,6 @@ func (in *Interface) pipeFor(endpoint uint8) (uint8, bool) {
 func (in *Interface) HasEndpoint(endpoint uint8) bool {
 	_, ok := in.pipes[endpoint]
 	return ok
-}
-
-// Read performs an IN transfer from the endpoint into buf and returns the number
-// of bytes read. It blocks until the transfer completes.
-func (in *Interface) Read(endpoint uint8, buf []byte) (int, error) {
-	ref, ok := in.pipeFor(endpoint)
-	if !ok {
-		return 0, fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
-	}
-	size := uint32(len(buf))
-	var p uintptr
-	if len(buf) != 0 {
-		p = uintptr(unsafe.Pointer(&buf[0]))
-	}
-	kr := callIface(in.iface, vtReadPipe, uintptr(ref), p, uintptr(unsafe.Pointer(&size)))
-	runtime.KeepAlive(buf)
-	if kr != kernSuccess {
-		return 0, fmt.Errorf("iokit: ReadPipe(ep %#x) failed: %w", endpoint, ioReturnError(kr))
-	}
-	return int(size), nil
-}
-
-// Write performs an OUT transfer of buf to the endpoint and returns the number of
-// bytes written. It blocks until the transfer completes.
-func (in *Interface) Write(endpoint uint8, buf []byte) (int, error) {
-	ref, ok := in.pipeFor(endpoint)
-	if !ok {
-		return 0, fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
-	}
-	var p uintptr
-	if len(buf) != 0 {
-		p = uintptr(unsafe.Pointer(&buf[0]))
-	}
-	kr := callIface(in.iface, vtWritePipe, uintptr(ref), p, uintptr(len(buf)))
-	runtime.KeepAlive(buf)
-	if kr != kernSuccess {
-		return 0, fmt.Errorf("iokit: WritePipe(ep %#x) failed: %w", endpoint, ioReturnError(kr))
-	}
-	return len(buf), nil
 }
 
 // ClearHalt clears a stall on both ends of the endpoint's pipe: the host side

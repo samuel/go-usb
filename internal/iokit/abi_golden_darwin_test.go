@@ -18,6 +18,7 @@ var goldenDeviceVtable = map[string]int{
 	"ResetDevice":                  25,
 	"CreateInterfaceIterator":      28,
 	"DeviceRequestAsyncTO":         31,
+	"USBDeviceAbortPipeZero":       33,
 }
 
 // goldenInterfaceVtable holds IOUSBInterfaceInterface650 method indices.

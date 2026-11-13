@@ -267,3 +267,54 @@ func TestClearHaltAndReset(t *testing.T) {
 		t.Errorf("ResetEndpoint(%#02x): %v", epIn.EndpointAddress, err)
 	}
 }
+
+// TestSyncInterruptDeadlineAndClose drives the synchronous path on a real HID
+// interrupt endpoint. InterruptTransfer submits a bulk URB, which the kernel
+// turns into an interrupt URB. On an idle keyboard a deadline must end the read
+// cleanly, and Close must end a read blocked with no deadline at all.
+func TestSyncInterruptDeadlineAndClose(t *testing.T) {
+	dev := requireDevice(t, "HID device", func(d *usb.Device) bool {
+		return openable(d) && hasInterfaceClass(d, classHID)
+	})
+	ifaceNum, _, ep, ok := interfaceWithEndpoint(dev, classHID, xferInterrupt, usb.DirectionIn)
+	if !ok {
+		t.Skip("HID device has no interrupt-IN endpoint")
+	}
+	h, err := dev.Open(usb.WithAutoDetachKernelDriver())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if err := h.ClaimInterface(context.Background(), ifaceNum); err != nil {
+		t.Fatalf("ClaimInterface(%d): %v", ifaceNum, err)
+	}
+	size := max(int(ep.MaxPacketSize), 8)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	n, err := h.InterruptTransfer(ctx, int(ep.EndpointAddress), endpointDir(ep), make([]byte, size))
+	cancel()
+	switch {
+	case err == nil:
+		t.Logf("sync interrupt read returned %d bytes", n)
+	case errors.Is(err, context.DeadlineExceeded):
+		t.Log("sync interrupt read idle: clean deadline")
+	default:
+		t.Fatalf("sync interrupt read failed: %v", err)
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := h.InterruptTransfer(context.Background(), int(ep.EndpointAddress), endpointDir(ep), make([]byte, size))
+		errc <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // let the read block on the idle endpoint
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-errc:
+		t.Logf("blocked sync read ended by Close: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not end a sync read blocked with no deadline")
+	}
+}

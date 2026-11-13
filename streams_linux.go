@@ -6,18 +6,18 @@ import "samuelks.com/usb/internal/usbfs"
 // endpoint addresses and returns the number actually allocated, which may be
 // fewer than requested.
 func (h *DeviceHandle) AllocStreams(numStreams int, endpoints []int) (int, error) {
-	if err := h.checkOpen(); err != nil {
-		return 0, err
-	}
-	return h.desc.AllocStreams(uint32(numStreams), endpointBytes(endpoints))
+	var n int
+	err := h.useFD(func() error {
+		var err error
+		n, err = h.desc.AllocStreams(uint32(numStreams), endpointBytes(endpoints))
+		return err
+	})
+	return n, err
 }
 
 // FreeStreams releases the bulk streams allocated on the given endpoints.
 func (h *DeviceHandle) FreeStreams(endpoints []int) error {
-	if err := h.checkOpen(); err != nil {
-		return err
-	}
-	return h.desc.FreeStreams(endpointBytes(endpoints))
+	return h.useFD(func() error { return h.desc.FreeStreams(endpointBytes(endpoints)) })
 }
 
 // SubmitBulkStream submits an asynchronous bulk transfer on a specific stream of
