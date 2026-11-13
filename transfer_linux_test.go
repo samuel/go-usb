@@ -278,3 +278,30 @@ func TestTransferIDWrap(t *testing.T) {
 		}
 	}
 }
+
+// TestEndpointDirectionMismatch checks that every transfer entry point rejects
+// an IN endpoint address paired with DirectionOut instead of silently doing an
+// IN transfer.
+func TestEndpointDirectionMismatch(t *testing.T) {
+	fake := &fakeDevice{}
+	h := newTestHandle(fake, false)
+	ctx := context.Background()
+	if _, err := h.SubmitBulk(0x81, DirectionOut, make([]byte, 4)); err == nil {
+		t.Error("SubmitBulk accepted 0x81 with DirectionOut")
+	}
+	if _, err := h.SubmitInterrupt(0x82, DirectionOut, make([]byte, 4)); err == nil {
+		t.Error("SubmitInterrupt accepted 0x82 with DirectionOut")
+	}
+	if _, err := h.SubmitBulkStream(0x81, DirectionOut, 1, make([]byte, 4)); err == nil {
+		t.Error("SubmitBulkStream accepted 0x81 with DirectionOut")
+	}
+	if _, err := h.BulkTransfer(ctx, 0x81, DirectionOut, make([]byte, 4)); err == nil {
+		t.Error("BulkTransfer accepted 0x81 with DirectionOut")
+	}
+	if _, err := h.InterruptTransfer(ctx, 0x81, DirectionOut, make([]byte, 4)); err == nil {
+		t.Error("InterruptTransfer accepted 0x81 with DirectionOut")
+	}
+	if containsOp(fake.ops, "submit") {
+		t.Errorf("a rejected transfer still reached the device: ops=%v", fake.ops)
+	}
+}

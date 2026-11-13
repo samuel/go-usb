@@ -121,9 +121,11 @@ for _, d := range devices {
 Each enumerated `*Device` carries its sysfs metadata — parsed `Descriptor` tree,
 power/`Wakeup`, `MaxPowerMilliAmps`, and per-`Interface` `Endpoints`, bound
 `Driver`, and associated `DevNodes` (e.g. `ttyUSB0`, `sound/card1`, storage block
-devices). `Name` resolves a display name from the first `NameSource` that knows
-the device (both `*usbids.IDs` and `*usbids.HWDB` implement it), falling back to
-the device's own descriptor strings; `cmd/lsusb -v` renders the full tree.
+devices). `Name` resolves a "vendor product" display name the way usbutils
+does: the vendor and the product are each taken from the first `NameSource`
+that knows them (both `*usbids.IDs` and `*usbids.HWDB` implement it), each
+falling back to the device's own manufacturer or product string. `cmd/lsusb -v`
+renders the full tree.
 
 On Linux, enumeration is best-effort per device: a device or interface that
 cannot be read (for example one unplugged mid-walk) is logged with `slog` and
@@ -158,9 +160,13 @@ if err != nil {
 fmt.Printf("read %d bytes: %x\n", n, buf[:n])
 ```
 
-Interrupt transfers use the same signature (`h.InterruptTransfer`). After a
-stall, recover an endpoint with `h.ClearHalt(ctx, endpoint)` or
-`h.ResetEndpoint(ctx, endpoint)`.
+Interrupt transfers use the same signature (`h.InterruptTransfer`). The endpoint
+may be given as its number (`1`) or its full address (`0x81`); a full address
+whose direction bit disagrees with the direction argument is an error. Control
+transfers carry at most 65535 data bytes (`wLength`), and asynchronous transfers
+at most `math.MaxInt32`. After a stall, recover an endpoint with
+`h.ClearHalt(ctx, endpoint)`, which clears the halt on both the host and the
+device, or `h.ResetEndpoint(ctx, endpoint)`.
 
 ### Asynchronous transfers
 
@@ -210,6 +216,10 @@ for i, p := range it.Packets() {
 }
 ```
 
+Iso transfers are scheduled as soon as possible (Linux `USBDEVFS_URB_ISO_ASAP`).
+Packet lengths must be non-negative, and on macOS at most 65535. `Packets`
+returns a copy, and `PacketBuffer` returns nil for an out-of-range index.
+
 USB 3.0 bulk streams are allocated per endpoint, then addressed by stream id on
 submit:
 
@@ -222,7 +232,8 @@ _, _ = t.Wait(ctx)
 ```
 
 Use `WithAutoDetachKernelDriver()` to have `ClaimInterface` detach a bound kernel
-driver automatically (and `Close` reattach it):
+driver automatically (and `Close` reattach it). `Close` reattaches only a driver
+that was actually bound, so an interface you left unbound stays unbound:
 
 ```go
 h, err := dev.Open(usb.WithAutoDetachKernelDriver())

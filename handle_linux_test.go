@@ -23,6 +23,7 @@ type fakeDevice struct {
 	speed      usbfs.USBFSSpeed
 	caps       uint32
 	driver     string
+	driverErr  error
 
 	// device-management fakery
 	connectDevNum   uint32
@@ -196,7 +197,7 @@ func (f *fakeDevice) ActiveConfig(_ context.Context) (int, error) {
 
 func (f *fakeDevice) Driver(ifno int) (string, error) {
 	f.record(fmt.Sprintf("driver:%d", ifno))
-	return f.driver, nil
+	return f.driver, f.driverErr
 }
 
 func (f *fakeDevice) Capabilities(_ context.Context) (uint32, error) {
@@ -269,7 +270,7 @@ func TestClaimInterfaceTracksClaimed(t *testing.T) {
 }
 
 func TestClaimInterfaceAutoDetachTracksBoth(t *testing.T) {
-	fake := &fakeDevice{}
+	fake := &fakeDevice{driver: "usbhid"}
 	h := newTestHandle(fake, true)
 	mustClaim(t, h, 1)
 	if !containsOp(fake.ops, "detachclaim:1") {
@@ -287,7 +288,7 @@ func TestClaimInterfaceAutoDetachTracksBoth(t *testing.T) {
 }
 
 func TestDetachAndClaimTracksBoth(t *testing.T) {
-	fake := &fakeDevice{}
+	fake := &fakeDevice{driver: "usbhid"}
 	h := newTestHandle(fake, false)
 	if err := h.DetachKernelDriverAndClaimInterface(context.Background(), 2); err != nil {
 		t.Fatal(err)
@@ -297,6 +298,38 @@ func TestDetachAndClaimTracksBoth(t *testing.T) {
 	}
 	if _, ok := h.detached[2]; !ok {
 		t.Error("expected iface 2 detached")
+	}
+}
+
+// TestDetachRecordedOnlyForBoundDriver checks that a detach is recorded, and so
+// reversed on Close, only when a driver other than usbfs was bound. Reattaching
+// an interface that had no driver would make the kernel bind one the user may
+// have deliberately unbound.
+func TestDetachRecordedOnlyForBoundDriver(t *testing.T) {
+	cases := []struct {
+		name       string
+		driver     string
+		driverErr  error
+		wantDetach bool
+	}{
+		{"bound kernel driver", "usbhid", nil, true},
+		{"no driver", "", nil, false},
+		{"already usbfs", "usbfs", nil, false},
+		{"driver query failed", "", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		fake := &fakeDevice{driver: tc.driver, driverErr: tc.driverErr}
+		h := newTestHandle(fake, true)
+		mustClaim(t, h, 0)
+		if _, got := h.detached[0]; got != tc.wantDetach {
+			t.Errorf("%s: detached recorded = %v, want %v", tc.name, got, tc.wantDetach)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := containsOp(fake.ops, "attach:0"); got != tc.wantDetach {
+			t.Errorf("%s: Close reattached = %v, want %v (ops=%v)", tc.name, got, tc.wantDetach, fake.ops)
+		}
 	}
 }
 

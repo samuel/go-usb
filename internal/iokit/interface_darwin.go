@@ -20,6 +20,7 @@ const (
 	vtAbortPipe                       = 28
 	vtResetPipe                       = 29
 	vtClearPipeStall                  = 30
+	vtClearPipeStallBothEnds          = 45
 	vtReadPipe                        = 31
 	vtWritePipe                       = 32
 	vtReadPipeAsync                   = 33
@@ -228,14 +229,16 @@ func (in *Interface) Write(endpoint uint8, buf []byte) (int, error) {
 	return len(buf), nil
 }
 
-// ClearHalt clears a stall on the endpoint's pipe and resets its data toggle.
+// ClearHalt clears a stall on both ends of the endpoint's pipe: the host side
+// and, with a CLEAR_FEATURE(ENDPOINT_HALT) request, the device side, resetting
+// the data toggle. This matches Linux USBDEVFS_CLEAR_HALT.
 func (in *Interface) ClearHalt(endpoint uint8) error {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
 		return fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
 	}
-	if kr := callIface(in.iface, vtClearPipeStall, uintptr(ref)); kr != kernSuccess {
-		return fmt.Errorf("iokit: ClearPipeStall(ep %#x) failed: %w", endpoint, ioReturnError(kr))
+	if kr := callIface(in.iface, vtClearPipeStallBothEnds, uintptr(ref)); kr != kernSuccess {
+		return fmt.Errorf("iokit: ClearPipeStallBothEnds(ep %#x) failed: %w", endpoint, ioReturnError(kr))
 	}
 	return nil
 }

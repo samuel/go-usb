@@ -133,23 +133,35 @@ func (d *Device) ConfigDescriptorByValue(value uint8) (*ConfigurationDescriptor,
 	return nil, ErrConfigNotFound
 }
 
-// NameSource looks up a human-readable name for a vendor/product ID pair,
-// returning "" when it has none. *usbids.IDs and *usbids.HWDB implement it.
+// NameSource looks up human-readable vendor and product names, returning ""
+// for an unknown ID. *usbids.IDs and *usbids.HWDB implement it.
 type NameSource interface {
-	Name(vid, pid uint16) string
+	Vendor(vid uint16) string
+	Product(vid, pid uint16) string
 }
 
-// Name returns a human-readable name for the device from the first source that
-// knows it, falling back to the device's own manufacturer and product strings.
-// Nil sources are skipped; the result is "" when nothing is known.
+// Name returns a human-readable "vendor product" name for the device. The
+// vendor and product are resolved separately, as usbutils does: each comes from
+// the first source that knows it, falling back to the device's own
+// manufacturer or product string. So a database that knows only the vendor
+// still yields the device's own product string. Nil sources are skipped; the
+// result is "" when nothing is known.
 func (d *Device) Name(sources ...NameSource) string {
+	vendor := firstName(sources, func(s NameSource) string { return s.Vendor(d.VendorID) }, d.Manufacturer)
+	product := firstName(sources, func(s NameSource) string { return s.Product(d.VendorID, d.ProductID) }, d.Product)
+	return strings.TrimSpace(vendor + " " + product)
+}
+
+// firstName returns the first non-empty lookup result among sources, or
+// fallback trimmed of spaces.
+func firstName(sources []NameSource, lookup func(NameSource) string, fallback string) string {
 	for _, src := range sources {
 		if src == nil {
 			continue
 		}
-		if name := src.Name(d.VendorID, d.ProductID); name != "" {
+		if name := lookup(src); name != "" {
 			return name
 		}
 	}
-	return strings.TrimSpace(d.Manufacturer + " " + d.Product)
+	return strings.TrimSpace(fallback)
 }

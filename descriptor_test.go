@@ -211,3 +211,49 @@ func TestDecodeDescriptorLittleEndian(t *testing.T) {
 		t.Errorf("endpoint MaxPacketSize = %#04x, want 0x0240", got)
 	}
 }
+
+// TestDecodeDescriptorZeroPadding checks that a blob padded with zero bytes,
+// as some devices pad up to wTotalLength, parses instead of failing.
+func TestDecodeDescriptorZeroPadding(t *testing.T) {
+	blob := []byte{
+		18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40,
+		0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		9, 0x02, 18, 0x00, 0x01, 0x01, 0x00, 0xa0, 0x31,
+		9, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+		0, 0, 0, 0,
+	}
+	d, err := DecodeDescriptor(bytes.NewReader(blob))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Configurations) != 1 || len(d.Configurations[0].Interfaces) != 1 {
+		t.Errorf("parsed %+v, want one configuration with one interface", d.Configurations)
+	}
+}
+
+// TestDecodeDescriptorIADResetsContext checks that a class descriptor after an
+// interface association descriptor belongs to the configuration, not to the
+// previous function's last endpoint.
+func TestDecodeDescriptorIADResetsContext(t *testing.T) {
+	blob := []byte{
+		18, 0x01, 0x00, 0x02, 0xef, 0x02, 0x01, 0x40,
+		0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		9, 0x02, 40, 0x00, 0x02, 0x01, 0x00, 0xa0, 0x31,
+		9, 0x04, 0x00, 0x00, 0x01, 0xff, 0x00, 0x00, 0x00,
+		7, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00,
+		8, 0x0b, 0x01, 0x01, 0x0e, 0x03, 0x00, 0x00, // IAD for interface 1
+		4, 0x24, 0x01, 0x00, // class descriptor after the IAD
+	}
+	d, err := DecodeDescriptor(bytes.NewReader(blob))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := d.Configurations[0]
+	ep := cfg.Interfaces[0].AltSettings[0].Endpoints[0]
+	if len(ep.Extra) != 0 {
+		t.Errorf("endpoint Extra = % x, want none", ep.Extra)
+	}
+	if !bytes.Equal(cfg.Extra, []byte{4, 0x24, 0x01, 0x00}) {
+		t.Errorf("config Extra = % x, want the class descriptor", cfg.Extra)
+	}
+}

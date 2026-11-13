@@ -33,6 +33,7 @@ var goldenInterfaceVtable = map[string]int{
 	"AbortPipe":                       28,
 	"ResetPipe":                       29,
 	"ClearPipeStall":                  30,
+	"ClearPipeStallBothEnds":          45,
 	"ReadPipe":                        31,
 	"WritePipe":                       32,
 	"ReadPipeAsync":                   33,

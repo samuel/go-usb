@@ -188,12 +188,18 @@ func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direc
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkTransferLength(len(data)); err != nil {
+		return 0, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return 0, ErrHandleClosed
 	}
-	addr := uint8(endpoint) | uint8(dir)
 	in, err := h.ifaceForEndpoint(addr)
 	if err != nil {
 		return 0, err

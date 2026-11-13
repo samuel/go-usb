@@ -4,11 +4,17 @@ import (
 	"encoding/binary"
 	"slices"
 	"testing"
+	"time"
 )
 
-// hwdbEntry is a (glob pattern, key, value) triple inserted into a test database.
+// hwdbEntry is a (glob pattern, key, value) triple inserted into a test
+// database. file, line, and priority fill the v2 provenance fields when the
+// value-entry stride has room for them.
 type hwdbEntry struct {
 	pattern, key, value string
+	file                string
+	line                uint32
+	priority            uint16
 }
 
 // rnode is a radix-trie node used by buildHWDB. prefix is the full edge label from
@@ -19,7 +25,7 @@ type hwdbEntry struct {
 type rnode struct {
 	prefix   string
 	children []*rnode
-	values   [][2]string
+	values   []hwdbEntry
 }
 
 func commonPrefix(a, b string) int {
@@ -31,7 +37,7 @@ func commonPrefix(a, b string) int {
 	return i
 }
 
-func (n *rnode) insert(key string, vals [][2]string) {
+func (n *rnode) insert(key string, vals []hwdbEntry) {
 	if key == "" {
 		n.values = append(n.values, vals...)
 		return
@@ -58,8 +64,9 @@ func (n *rnode) insert(key string, vals [][2]string) {
 }
 
 // buildHWDB serializes entries into a hwdb.bin image with the given value-entry
-// stride, 16 for the v1 layout or 40 for the versioned one. The layout is an
-// 80-byte header, the nodes, then the strings, with all offsets absolute.
+// stride: 16 for the v1 layout, 32 for v2, or larger for a future layout with
+// trailing fields. The layout is an 80-byte header, the nodes, then the
+// strings, with all offsets absolute.
 func buildHWDB(valueEntrySize int, entries []hwdbEntry) []byte {
 	const (
 		headerSize = 80
@@ -69,7 +76,7 @@ func buildHWDB(valueEntrySize int, entries []hwdbEntry) []byte {
 
 	root := &rnode{}
 	for _, e := range entries {
-		root.insert(e.pattern, [][2]string{{e.key, e.value}})
+		root.insert(e.pattern, []hwdbEntry{e})
 	}
 
 	// Pass 1: a deterministic order, root first, children sorted by edge byte.
@@ -133,11 +140,16 @@ func buildHWDB(valueEntrySize int, entries []hwdbEntry) []byte {
 			binary.LittleEndian.PutUint64(nodes[p+8:], nodeOff[c])
 			p += childSize
 		}
-		for _, kv := range n.values {
+		for _, e := range n.values {
 			// Real hwdb stores keys with a leading-space prefix.
-			binary.LittleEndian.PutUint64(nodes[p:], intern(" "+kv[0]))
-			binary.LittleEndian.PutUint64(nodes[p+8:], intern(kv[1]))
-			p += uint64(valueEntrySize) // any v2 trailing fields stay zero
+			binary.LittleEndian.PutUint64(nodes[p:], intern(" "+e.key))
+			binary.LittleEndian.PutUint64(nodes[p+8:], intern(e.value))
+			if valueEntrySize >= hwdbValueEntry2Size {
+				binary.LittleEndian.PutUint64(nodes[p+16:], intern(e.file))
+				binary.LittleEndian.PutUint32(nodes[p+24:], e.line)
+				binary.LittleEndian.PutUint16(nodes[p+28:], e.priority)
+			}
+			p += uint64(valueEntrySize) // any further trailing fields stay zero
 		}
 	}
 
@@ -160,15 +172,15 @@ func buildHWDB(valueEntrySize int, entries []hwdbEntry) []byte {
 // sampleHWDBEntries mirrors udev's 20-usb-vendor-model.hwdb: uppercase hex
 // modalias patterns with a trailing '*'.
 var sampleHWDBEntries = []hwdbEntry{
-	{"usb:v1D6B*", "ID_VENDOR_FROM_DATABASE", "Linux Foundation"},
-	{"usb:v1D6Bp0002*", "ID_MODEL_FROM_DATABASE", "2.0 root hub"},
-	{"usb:v046D*", "ID_VENDOR_FROM_DATABASE", "Logitech, Inc."},
-	{"usb:v05*", "ID_VENDOR_FROM_DATABASE", "Generic 05xx"}, // exercises a non-trailing '*'
+	{pattern: "usb:v1D6B*", key: "ID_VENDOR_FROM_DATABASE", value: "Linux Foundation"},
+	{pattern: "usb:v1D6Bp0002*", key: "ID_MODEL_FROM_DATABASE", value: "2.0 root hub"},
+	{pattern: "usb:v046D*", key: "ID_VENDOR_FROM_DATABASE", value: "Logitech, Inc."},
+	{pattern: "usb:v05*", key: "ID_VENDOR_FROM_DATABASE", value: "Generic 05xx"}, // exercises a non-trailing '*'
 }
 
 func TestHWDBName(t *testing.T) {
-	// Both the 16- and 40-byte value-entry strides must work.
-	for _, ves := range []int{16, 40} {
+	// The v1 (16), v2 (32), and a larger future value-entry stride must work.
+	for _, ves := range []int{16, 32, 40} {
 		h, err := ParseHWDB(buildHWDB(ves, sampleHWDBEntries))
 		if err != nil {
 			t.Fatalf("ves=%d: ParseHWDB: %v", ves, err)
@@ -222,5 +234,148 @@ func TestHWDBTruncated(t *testing.T) {
 	}
 	if got := h.Name(0x1d6b, 0x0002); got != "" {
 		t.Errorf("truncated HWDB Name = %q, want \"\"", got)
+	}
+}
+
+// TestHWDBVendorProduct checks the separate vendor and product lookups.
+func TestHWDBVendorProduct(t *testing.T) {
+	h, err := ParseHWDB(buildHWDB(32, sampleHWDBEntries))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Vendor(0x1d6b); got != "Linux Foundation" {
+		t.Errorf("Vendor = %q, want Linux Foundation", got)
+	}
+	if got := h.Product(0x1d6b, 0x0002); got != "2.0 root hub" {
+		t.Errorf("Product = %q, want 2.0 root hub", got)
+	}
+	if got := h.Product(0x046d, 0xc52b); got != "" {
+		t.Errorf("Product of an unknown model = %q, want \"\"", got)
+	}
+	var nilH *HWDB
+	if nilH.Vendor(1) != "" || nilH.Product(1, 2) != "" {
+		t.Error("nil HWDB lookups must return \"\"")
+	}
+}
+
+// TestHWDBFilePriority checks that a duplicate key keeps the value with the
+// higher file priority, then the later line, as sd-hwdb does, regardless of
+// which pattern matched last. With priority 0 the filename offset orders them.
+func TestHWDBFilePriority(t *testing.T) {
+	const key = "ID_VENDOR_FROM_DATABASE"
+	cases := []struct {
+		name    string
+		entries []hwdbEntry
+		want    string
+	}{
+		{
+			// The more specific pattern matches last but has the lower priority.
+			"priority beats match order",
+			[]hwdbEntry{
+				{pattern: "usb:v1D6B*", key: key, value: "local override", file: "b", line: 1, priority: 20},
+				{pattern: "usb:v1D6Bp*", key: key, value: "vendor db", file: "a", line: 9, priority: 10},
+			},
+			"local override",
+		},
+		{
+			"equal priority, later line wins",
+			[]hwdbEntry{
+				{pattern: "usb:v1D6B*", key: key, value: "line 9", file: "a", line: 9, priority: 10},
+				{pattern: "usb:v1D6Bp*", key: key, value: "line 3", file: "a", line: 3, priority: 10},
+			},
+			"line 9",
+		},
+		{
+			// Without priorities, the file with the higher string offset wins,
+			// even though the other pattern matches later. The builder interns ""
+			// first, so it has the lowest offset of any filename.
+			"no priority, filename offset orders",
+			[]hwdbEntry{
+				{pattern: "usb:v1D6B*", key: key, value: "higher offset", file: "later.hwdb", line: 1},
+				{pattern: "usb:v1D6Bp*", key: key, value: "lowest offset", file: "", line: 1},
+			},
+			"higher offset",
+		},
+	}
+	for _, tc := range cases {
+		h, err := ParseHWDB(buildHWDB(32, tc.entries))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := h.Lookup("usb:v1D6Bp0002")[key]; got != tc.want {
+			t.Errorf("%s: %s = %q, want %q", tc.name, key, got, tc.want)
+		}
+	}
+}
+
+// TestHWDBQueryBudget feeds a crafted file in which every node's two child
+// edges point at the same next node. The glob walk would visit 2^depth paths;
+// the per-query budget must cut it off promptly.
+func TestHWDBQueryBudget(t *testing.T) {
+	const (
+		headerSize = 80
+		nodeHdr    = 24
+		childSize  = 16
+		depth      = 64
+	)
+	// Node 0 is the root, with one '*' edge to node 1. Nodes 1..depth each have
+	// 'a' and 'b' edges to the next node; the last has one value.
+	nodeSize := func(i int) int {
+		switch {
+		case i == 0:
+			return nodeHdr + childSize
+		case i < depth:
+			return nodeHdr + 2*childSize
+		default:
+			return nodeHdr + 16
+		}
+	}
+	offs := make([]uint64, depth+1)
+	cursor := uint64(headerSize)
+	for i := range offs {
+		offs[i] = cursor
+		cursor += uint64(nodeSize(i))
+	}
+	strings := cursor
+	data := make([]byte, cursor)
+	data = append(data, 0)                                         // "" at strings
+	data = append(data, " ID_VENDOR_FROM_DATABASE\x00slow\x00"...) // key, value
+	keyOff, valOff := strings+1, strings+1+uint64(len(" ID_VENDOR_FROM_DATABASE"))+1
+
+	copy(data, hwdbSignature)
+	binary.LittleEndian.PutUint64(data[32:], nodeHdr)
+	binary.LittleEndian.PutUint64(data[40:], childSize)
+	binary.LittleEndian.PutUint64(data[48:], 16)
+	binary.LittleEndian.PutUint64(data[56:], headerSize)
+	for i, off := range offs {
+		binary.LittleEndian.PutUint64(data[off:], strings) // empty prefix
+		p := off + nodeHdr
+		switch {
+		case i == 0:
+			data[off+8] = 1
+			data[p] = '*'
+			binary.LittleEndian.PutUint64(data[p+8:], offs[1])
+		case i < depth:
+			data[off+8] = 2
+			for j, c := range []byte{'a', 'b'} {
+				e := p + uint64(j)*childSize
+				data[e] = c
+				binary.LittleEndian.PutUint64(data[e+8:], offs[i+1])
+			}
+		default:
+			binary.LittleEndian.PutUint64(data[off+16:], 1)
+			binary.LittleEndian.PutUint64(data[p:], keyOff)
+			binary.LittleEndian.PutUint64(data[p+8:], valOff)
+		}
+	}
+
+	h, err := ParseHWDB(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_ = h.Lookup("usb:v1D6B")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Lookup took %v on a crafted file; the query budget did not bound it", elapsed)
 	}
 }

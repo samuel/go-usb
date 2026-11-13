@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"time"
@@ -183,15 +184,21 @@ const (
 )
 
 // effectiveTimeoutMs returns the milliseconds remaining until ctx's deadline, or
-// 0 when ctx has no deadline, which the kernel reads as "wait indefinitely". An
-// imminent deadline clamps to 1ms so it is never mistaken for 0.
-func effectiveTimeoutMs(ctx context.Context) int {
+// 0 when ctx has no deadline, which the kernel reads as "wait indefinitely". The
+// result is clamped to [1, MaxUint32], computed in int64 so a distant deadline
+// neither overflows a 32-bit int nor wraps to 0, and an imminent one is never
+// mistaken for 0.
+func effectiveTimeoutMs(ctx context.Context) uint32 {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return 0
 	}
-	return max(1, int(time.Until(deadline).Milliseconds()))
+	return uint32(min(max(time.Until(deadline).Milliseconds(), 1), math.MaxUint32))
 }
+
+// maxControlLength is the largest data stage a control transfer can carry: its
+// length travels in the 16-bit wLength field.
+const maxControlLength = 0xFFFF
 
 // ControlTransfer performs a synchronous control transfer on endpoint zero and
 // returns the number of bytes transferred. data carries the payload in both
@@ -200,6 +207,9 @@ func effectiveTimeoutMs(ctx context.Context) int {
 func (d *DeviceDesc) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if len(data) > maxControlLength {
+		return 0, fmt.Errorf("usb: control data length %d exceeds wLength max %d", len(data), maxControlLength)
 	}
 
 	// Deliberately not pinned; see the package documentation.
@@ -213,7 +223,7 @@ func (d *DeviceDesc) ControlTransfer(ctx context.Context, requestType, request b
 		Value:       value,
 		Index:       index,
 		Length:      uint16(len(data)),
-		TimeoutMs:   uint32(effectiveTimeoutMs(ctx)),
+		TimeoutMs:   effectiveTimeoutMs(ctx),
 		Data:        dataPtr,
 	}))
 	runtime.KeepAlive(data)
@@ -361,7 +371,7 @@ func (d *DeviceDesc) BulkTransfer(ctx context.Context, ep int, dir Direction, da
 	tx := &usbfsBulkTransfer{
 		Endpoint:  uint32(ep) | uint32(dir),
 		Length:    uint32(len(data)),
-		TimeoutMs: uint32(effectiveTimeoutMs(ctx)),
+		TimeoutMs: effectiveTimeoutMs(ctx),
 		Data:      dataPtr,
 	}
 	r, err := ioctl(d.fd, USBDEVFS_BULK, unsafe.Pointer(tx))

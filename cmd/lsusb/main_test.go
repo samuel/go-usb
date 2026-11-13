@@ -53,3 +53,48 @@ func TestTreeDevices(t *testing.T) {
 		t.Errorf("tree output mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
+
+func TestParseHex(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    uint64
+		wantErr bool
+	}{
+		{"0x1d6b", 0x1d6b, false},
+		{"0X1D6B", 0x1d6b, false},
+		{"1d6b", 0x1d6b, false},
+		{"0x0002", 0x0002, false}, // leading zero digits are kept as digits
+		{"0", 0, false},
+		{"00", 0, false},
+		{"x12", 0, true}, // TrimLeft("0xX") used to accept this as 0x12
+		{"0x", 0, true},
+		{"", 0, true},
+	}
+	for _, tc := range cases {
+		got, err := parseHex(tc.in, 16, 16)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("parseHex(%q) err = %v, want error %v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Errorf("parseHex(%q) = %#x, want %#x", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDriverWithPorts(t *testing.T) {
+	cases := []struct {
+		driver   string
+		numPorts int
+		want     string
+	}{
+		{"hub", 4, "hub/4p"},
+		{"usbhid", 0, "usbhid"},
+		{"", 0, "[none]"},
+	}
+	for _, tc := range cases {
+		if got := driverWithPorts(tc.driver, tc.numPorts); got != tc.want {
+			t.Errorf("driverWithPorts(%q, %d) = %q, want %q", tc.driver, tc.numPorts, got, tc.want)
+		}
+	}
+}

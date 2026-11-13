@@ -57,12 +57,18 @@ func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte) 
 }
 
 func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTransferLength(len(buf)); err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return nil, ErrHandleClosed
 	}
-	addr := uint8(endpoint) | uint8(dir)
 	in, err := h.ifaceForEndpoint(addr)
 	if err != nil {
 		return nil, err

@@ -147,7 +147,7 @@ func DecodeDescriptor(r io.Reader) (*Descriptor, error) {
 	)
 	for {
 		rec, err := readRecord(br)
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || errors.Is(err, errDescriptorPadding) {
 			break
 		} else if err != nil {
 			return nil, err
@@ -202,6 +202,10 @@ func DecodeDescriptor(r io.Reader) (*Descriptor, error) {
 				FunctionProtocol: body[4],
 				FunctionIndex:    body[5],
 			})
+			// An IAD starts a new function, so class descriptors that follow
+			// belong to the configuration until the next interface, not to the
+			// previous function's last endpoint.
+			curIface, curEP = nil, nil
 		case descTypeInterface:
 			if len(body) < 7 {
 				return nil, fmt.Errorf("usb: short interface descriptor (%d bytes)", len(rec))
@@ -262,12 +266,19 @@ func DecodeDescriptor(r io.Reader) (*Descriptor, error) {
 	return des, nil
 }
 
+// errDescriptorPadding reports a zero bLength, which some devices use to pad a
+// descriptor blob out to wTotalLength. It ends the parse rather than failing it.
+var errDescriptorPadding = errors.New("usb: descriptor padding")
+
 // readRecord reads one length-prefixed descriptor and returns the whole record,
 // including the leading bLength byte.
 func readRecord(br *bufio.Reader) ([]byte, error) {
 	bLength, err := br.ReadByte()
 	if err != nil {
 		return nil, err
+	}
+	if bLength == 0 {
+		return nil, errDescriptorPadding
 	}
 	if bLength < 2 {
 		return nil, errors.New("usb: short length while reading descriptor")

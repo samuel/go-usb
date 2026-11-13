@@ -2,8 +2,7 @@ package usb
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"slices"
 	"unsafe"
 
 	"samuelks.com/usb/internal/usbfs"
@@ -22,17 +21,16 @@ type IsoTransfer struct {
 
 // SubmitIso submits an asynchronous isochronous transfer on the given endpoint.
 // All packets share buf, laid out back to back at the requested packetLengths,
-// whose sum must not exceed len(buf).
+// whose sum must not exceed len(buf). The transfer is scheduled as soon as
+// possible.
 func (h *DeviceHandle) SubmitIso(endpoint int, dir Direction, buf []byte, packetLengths []int) (*IsoTransfer, error) {
-	if len(packetLengths) == 0 {
-		return nil, errors.New("usb: iso transfer needs at least one packet")
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return nil, err
 	}
-	var total int
-	for _, l := range packetLengths {
-		total += l
-	}
-	if total > len(buf) {
-		return nil, fmt.Errorf("usb: iso packet lengths sum to %d, exceeds buffer length %d", total, len(buf))
+	total, err := isoTotal(buf, packetLengths, maxTransferLength)
+	if err != nil {
+		return nil, err
 	}
 
 	urb, descs, backing := usbfs.NewISOURB(len(packetLengths))
@@ -41,7 +39,8 @@ func (h *DeviceHandle) SubmitIso(endpoint int, dir Direction, buf []byte, packet
 		bufPtr = uintptr(unsafe.Pointer(&buf[0]))
 	}
 	urb.Type = usbfs.URBTypeISO
-	urb.Endpoint = byte(endpoint) | byte(dir)
+	urb.Flags = usbfs.URBISOASAP
+	urb.Endpoint = addr
 	urb.Buffer = bufPtr
 	urb.BufferLength = int32(total)
 	urb.NumberOfPackets = int32(len(packetLengths))
@@ -82,22 +81,19 @@ func (t *IsoTransfer) complete(u *usbfs.URB) {
 	close(t.done)
 }
 
-// Packets returns the per-packet descriptors. Only valid after Done is closed.
+// Packets returns a copy of the per-packet results. Only valid after Done is
+// closed.
 func (t *IsoTransfer) Packets() []IsoPacket {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.packets
+	return slices.Clone(t.packets)
 }
 
 // PacketBuffer returns the sub-slice of the transfer buffer for packet i, at its
-// full requested length. For an IN packet, Packets()[i].ActualLength gives the
-// valid extent.
+// full requested length, or nil when i is out of range. For an IN packet,
+// Packets()[i].ActualLength gives the valid extent.
 func (t *IsoTransfer) PacketBuffer(i int) []byte {
-	off := 0
-	for j := range i {
-		off += t.packets[j].Length
-	}
-	return t.dataBuf[off : off+t.packets[i].Length]
+	return isoPacketBuffer(t.dataBuf, t.packets, i)
 }
 
 // Wait blocks until the transfer completes, or cancels it if ctx is cancelled

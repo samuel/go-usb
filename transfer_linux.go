@@ -102,13 +102,20 @@ func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte) 
 // submit builds a bulk or interrupt URB and registers it. numberOfPackets
 // carries the stream id for SubmitBulkStream and is 0 otherwise.
 func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberOfPackets int32, buf []byte) (*Transfer, error) {
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTransferLength(len(buf)); err != nil {
+		return nil, err
+	}
 	var bufPtr uintptr
 	if len(buf) != 0 {
 		bufPtr = uintptr(unsafe.Pointer(&buf[0]))
 	}
 	urb := h.getURB()
 	urb.Type = urbType
-	urb.Endpoint = byte(endpoint) | byte(dir)
+	urb.Endpoint = addr
 	urb.Buffer = bufPtr
 	urb.BufferLength = int32(len(buf))
 	urb.NumberOfPackets = numberOfPackets

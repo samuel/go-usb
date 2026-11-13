@@ -8,6 +8,7 @@
 package iokit
 
 import (
+	"bytes"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -32,6 +33,9 @@ var (
 	cfNumberGetValue             func(num uintptr, theType int32, valuePtr unsafe.Pointer) bool
 	cfBooleanGetValue            func(b uintptr) bool
 	cfStringGetCString           func(s uintptr, buf *byte, bufSize int64, encoding uint32) bool
+	cfStringGetCStringPtr        func(s uintptr, encoding uint32) *byte
+	cfStringGetLength            func(s uintptr) int64
+	cfStringGetMaxSize           func(length int64, encoding uint32) int64
 	cfDataGetLength              func(d uintptr) int64
 	cfDataGetBytePtr             func(d uintptr) *byte
 	cfDictionaryGetCount         func(d uintptr) int64
@@ -48,6 +52,9 @@ func registerCoreFoundation(lib uintptr) {
 	purego.RegisterLibFunc(&cfNumberGetValue, lib, "CFNumberGetValue")
 	purego.RegisterLibFunc(&cfBooleanGetValue, lib, "CFBooleanGetValue")
 	purego.RegisterLibFunc(&cfStringGetCString, lib, "CFStringGetCString")
+	purego.RegisterLibFunc(&cfStringGetCStringPtr, lib, "CFStringGetCStringPtr")
+	purego.RegisterLibFunc(&cfStringGetLength, lib, "CFStringGetLength")
+	purego.RegisterLibFunc(&cfStringGetMaxSize, lib, "CFStringGetMaximumSizeForEncoding")
 	purego.RegisterLibFunc(&cfDataGetLength, lib, "CFDataGetLength")
 	purego.RegisterLibFunc(&cfDataGetBytePtr, lib, "CFDataGetBytePtr")
 	purego.RegisterLibFunc(&cfDictionaryGetCount, lib, "CFDictionaryGetCount")
@@ -60,15 +67,34 @@ func cfStringToGo(s uintptr) string {
 	if s == 0 {
 		return ""
 	}
-	var buf [1024]byte
-	if !cfStringGetCString(s, &buf[0], int64(len(buf)), kCFStringEncodingUTF8) {
+	// The fast path returns the string's internal UTF-8 storage when it has
+	// one. That memory belongs to s, so it is copied out.
+	if p := cfStringGetCStringPtr(s, kCFStringEncodingUTF8); p != nil {
+		return cStringToGo(p)
+	}
+	// Otherwise copy into a buffer sized for the worst-case UTF-8 encoding,
+	// plus the terminating NUL.
+	size := cfStringGetMaxSize(cfStringGetLength(s), kCFStringEncodingUTF8) + 1
+	if size <= 1 {
 		return ""
 	}
+	buf := make([]byte, size)
+	if !cfStringGetCString(s, &buf[0], size, kCFStringEncodingUTF8) {
+		return ""
+	}
+	if i := bytes.IndexByte(buf, 0); i >= 0 {
+		buf = buf[:i]
+	}
+	return string(buf)
+}
+
+// cStringToGo copies a NUL-terminated C string into a Go string.
+func cStringToGo(p *byte) string {
 	n := 0
-	for n < len(buf) && buf[n] != 0 {
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
 		n++
 	}
-	return string(buf[:n])
+	return string(unsafe.Slice(p, n))
 }
 
 // cfValueToGo decodes a CFTypeRef into an int64, string, []byte or bool. It

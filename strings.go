@@ -22,10 +22,14 @@ const (
 	descTypeDeviceCapability = 0x10
 )
 
+// maxStringDescriptor is the wLength used to read a string descriptor: the
+// largest bLength can express. Some devices stall a request for 256.
+const maxStringDescriptor = 255
+
 // StringDescriptor reads the string descriptor at index in the given language
 // and returns it decoded from UTF-16LE.
 func (h *DeviceHandle) StringDescriptor(ctx context.Context, index uint8, langID uint16) (string, error) {
-	var buf [256]byte
+	var buf [maxStringDescriptor]byte
 	n, err := h.ControlTransfer(ctx, reqDirIn, reqGetDescriptor, uint16(descTypeString)<<8|uint16(index), langID, buf[:])
 	if err != nil {
 		return "", fmt.Errorf("usb: failed to read string descriptor %d: %w", index, err)
@@ -40,7 +44,7 @@ func (h *DeviceHandle) StringDescriptorASCII(ctx context.Context, index uint8) (
 		return "", nil
 	}
 	// Descriptor 0 holds the array of supported language IDs.
-	var buf [256]byte
+	var buf [maxStringDescriptor]byte
 	n, err := h.ControlTransfer(ctx, reqDirIn, reqGetDescriptor, uint16(descTypeString)<<8, 0, buf[:])
 	if err != nil {
 		return "", fmt.Errorf("usb: failed to read language IDs: %w", err)
@@ -292,9 +296,12 @@ func (h *DeviceHandle) BOSDescriptor(ctx context.Context) (*BOSDescriptor, error
 		return nil, fmt.Errorf("usb: invalid BOS wTotalLength %d", total)
 	}
 	buf := make([]byte, total)
-	if _, err := h.ControlTransfer(ctx, reqDirIn, reqGetDescriptor, uint16(descTypeBOS)<<8, 0, buf); err != nil {
+	n, err = h.ControlTransfer(ctx, reqDirIn, reqGetDescriptor, uint16(descTypeBOS)<<8, 0, buf)
+	if err != nil {
 		return nil, fmt.Errorf("usb: failed to read BOS: %w", err)
 	}
+	// Parse only what the device returned; the rest of buf is zero padding.
+	buf = buf[:n]
 
 	bos := &BOSDescriptor{}
 	for off := len(hdr); off+2 <= len(buf); {

@@ -2,8 +2,8 @@ package usb
 
 import (
 	"context"
-	"errors"
-	"fmt"
+	"math"
+	"slices"
 	"sync"
 
 	"samuelks.com/usb/internal/iokit"
@@ -47,15 +47,13 @@ func (t *IsoTransfer) abort() error { return t.iface.AbortPipe(t.endpoint) }
 // All packets share buf, laid out back to back at the requested packetLengths,
 // whose sum must not exceed len(buf).
 func (h *DeviceHandle) SubmitIso(endpoint int, dir Direction, buf []byte, packetLengths []int) (*IsoTransfer, error) {
-	if len(packetLengths) == 0 {
-		return nil, errors.New("usb: iso transfer needs at least one packet")
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return nil, err
 	}
-	var total int
-	for _, l := range packetLengths {
-		total += l
-	}
-	if total > len(buf) {
-		return nil, fmt.Errorf("usb: iso packet lengths sum to %d, exceeds buffer length %d", total, len(buf))
+	// IOUSBIsocFrame carries each packet's requested length in a 16-bit field.
+	if _, err := isoTotal(buf, packetLengths, math.MaxUint16); err != nil {
+		return nil, err
 	}
 
 	h.mu.Lock()
@@ -63,7 +61,6 @@ func (h *DeviceHandle) SubmitIso(endpoint int, dir Direction, buf []byte, packet
 	if h.closed {
 		return nil, ErrHandleClosed
 	}
-	addr := uint8(endpoint) | uint8(dir)
 	in, err := h.ifaceForEndpoint(addr)
 	if err != nil {
 		return nil, err
@@ -138,23 +135,19 @@ func (t *IsoTransfer) Status() TransferStatus {
 	return t.status
 }
 
-// Packets returns the per-packet results. They are valid only after Done is
-// closed.
+// Packets returns a copy of the per-packet results. They are valid only after
+// Done is closed.
 func (t *IsoTransfer) Packets() []IsoPacket {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.packets
+	return slices.Clone(t.packets)
 }
 
 // PacketBuffer returns the sub-slice of the transfer buffer for packet i, at its
-// full requested length. For an IN packet, Packets()[i].ActualLength gives the
-// valid extent.
+// full requested length, or nil when i is out of range. For an IN packet,
+// Packets()[i].ActualLength gives the valid extent.
 func (t *IsoTransfer) PacketBuffer(i int) []byte {
-	off := 0
-	for j := range i {
-		off += t.packets[j].Length
-	}
-	return t.dataBuf[off : off+t.packets[i].Length]
+	return isoPacketBuffer(t.dataBuf, t.packets, i)
 }
 
 // Cancel requests cancellation of an in-flight transfer. It returns once the

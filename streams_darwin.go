@@ -3,6 +3,8 @@ package usb
 import (
 	"errors"
 	"fmt"
+
+	"samuelks.com/usb/internal/iokit"
 )
 
 // AllocStreams allocates up to numStreams USB 3.0 bulk streams on the given
@@ -14,27 +16,45 @@ func (h *DeviceHandle) AllocStreams(numStreams int, endpoints []int) (int, error
 	if h.closed {
 		return 0, ErrHandleClosed
 	}
+	if numStreams <= 0 {
+		return 0, fmt.Errorf("usb: invalid stream count %d", numStreams)
+	}
 	allocated := numStreams
+	// Endpoints already given streams, freed again if a later one fails so a
+	// failed call leaves no endpoint half-configured.
+	type configured struct {
+		in   *iokit.Interface
+		addr uint8
+	}
+	var done []configured
+	fail := func(err error) (int, error) {
+		for _, c := range done {
+			_ = c.in.CreateStreams(c.addr, 0) // best-effort rollback; err is what matters
+		}
+		return 0, err
+	}
 	for _, ep := range endpoints {
 		addr := uint8(ep)
 		in, err := h.ifaceForEndpoint(addr)
 		if err != nil {
-			return 0, err
+			return fail(err)
 		}
 		maxStreams, err := in.SupportsStreams(addr)
 		if err != nil {
-			return 0, err
+			return fail(err)
 		}
 		if maxStreams == 0 {
-			return 0, fmt.Errorf("usb: endpoint %#x does not support bulk streams", addr)
+			return fail(fmt.Errorf("usb: endpoint %#x does not support bulk streams", addr))
 		}
-		n := min(uint32(numStreams), maxStreams)
-		if err := in.CreateStreams(addr, n); err != nil {
-			return 0, err
+		if err := in.CreateStreams(addr, min(uint32(numStreams), maxStreams)); err != nil {
+			return fail(err)
 		}
-		if got, err := in.ConfiguredStreams(addr); err == nil && int(got) < allocated {
-			allocated = int(got)
+		done = append(done, configured{in, addr})
+		got, err := in.ConfiguredStreams(addr)
+		if err != nil {
+			return fail(err)
 		}
+		allocated = min(allocated, int(got))
 	}
 	return allocated, nil
 }
@@ -64,12 +84,18 @@ func (h *DeviceHandle) FreeStreams(endpoints []int) error {
 // SubmitBulkStream submits an asynchronous bulk transfer on a specific stream of
 // an endpoint. The stream must have been allocated with AllocStreams.
 func (h *DeviceHandle) SubmitBulkStream(endpoint int, dir Direction, streamID uint32, buf []byte) (*Transfer, error) {
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTransferLength(len(buf)); err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return nil, ErrHandleClosed
 	}
-	addr := uint8(endpoint) | uint8(dir)
 	in, err := h.ifaceForEndpoint(addr)
 	if err != nil {
 		return nil, err

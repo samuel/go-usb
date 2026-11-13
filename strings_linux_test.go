@@ -286,3 +286,42 @@ func TestBOSDescriptorShortHeader(t *testing.T) {
 		t.Fatal("BOSDescriptor returned nil error on a short header read")
 	}
 }
+
+// TestStringDescriptorLength checks that string descriptors are requested with
+// wLength 255, the largest bLength can express; some devices stall on 256.
+func TestStringDescriptorLength(t *testing.T) {
+	var lengths []int
+	fake := &fakeDevice{controlFn: func(_, _ byte, _, _ uint16, data []byte) (int, error) {
+		lengths = append(lengths, len(data))
+		return copy(data, []byte{0x04, 0x03, 0x09, 0x04}), nil
+	}}
+	h := newTestHandle(fake, false)
+	if _, err := h.StringDescriptorASCII(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(lengths) != 2 || lengths[0] != 255 || lengths[1] != 255 {
+		t.Errorf("request lengths = %v, want [255 255]", lengths)
+	}
+}
+
+// TestBOSDescriptorShortRead checks that the BOS is parsed only from the bytes
+// the device returned, not from the rest of the wTotalLength buffer.
+func TestBOSDescriptorShortRead(t *testing.T) {
+	blob := bosBlob(capRecord(0x02, []byte{0x06, 0, 0, 0}), capRecord(0x04, make([]byte, 17)))
+	short := len(blob) - 20 // the second, 20-byte capability did not arrive
+	fake := &fakeDevice{controlFn: func(_, _ byte, _, _ uint16, data []byte) (int, error) {
+		copy(data, blob) // leaves stale bytes past what the device "returned"
+		if len(data) < len(blob) {
+			return len(data), nil // the 5-byte header read
+		}
+		return short, nil
+	}}
+	h := newTestHandle(fake, false)
+	bos, err := h.BOSDescriptor(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bos.DeviceCapabilities) != 1 {
+		t.Errorf("capabilities = %d, want 1 (only the bytes returned)", len(bos.DeviceCapabilities))
+	}
+}

@@ -165,3 +165,21 @@ func TestSetAltSettingKeepsPipes(t *testing.T) {
 	defer cancel()
 	_, _ = tr.Wait(wctx)
 }
+
+// ClearHalt clears both ends of the pipe through ClearPipeStallBothEnds, so the
+// call must succeed on an endpoint that is not stalled and leave it usable.
+func TestClearHaltBothEnds(t *testing.T) {
+	h, _, ep := openIdleIn(t)
+	defer h.Close() //nolint:errcheck // test cleanup
+	ctx := context.Background()
+	if err := h.ClearHalt(ctx, 0x80|ep); err != nil {
+		t.Fatalf("ClearHalt: %v", err)
+	}
+	tr, err := h.SubmitBulk(ep, DirectionIn, make([]byte, 64))
+	if err != nil {
+		t.Fatalf("SubmitBulk after ClearHalt: %v", err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_, _ = tr.Wait(wctx)
+}

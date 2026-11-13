@@ -100,6 +100,7 @@ func ParseIDs(r io.Reader) (*IDs, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
+		// ScanLines already drops the \r of a CRLF line ending.
 		line := sc.Text()
 		if line == "" || line[0] == '#' {
 			continue

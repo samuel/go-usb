@@ -118,3 +118,22 @@ func TestNilIDs(t *testing.T) {
 		t.Errorf("nil ClassName = %q, want \"\"", got)
 	}
 }
+
+// TestParseIDsCRLF checks that a usb.ids file with CRLF line endings parses
+// with no carriage return left in the names. bufio.ScanLines strips the \r;
+// this pins that the parser keeps relying on it.
+func TestParseIDsCRLF(t *testing.T) {
+	ids, err := ParseIDs(strings.NewReader(strings.ReplaceAll(sampleIDs, "\n", "\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids.Vendor(0x1d6b); got != "Linux Foundation" {
+		t.Errorf("Vendor = %q, want Linux Foundation", got)
+	}
+	if got := ids.Product(0x1d6b, 0x0002); got != "2.0 root hub" {
+		t.Errorf("Product = %q, want 2.0 root hub", got)
+	}
+	if got := ids.ClassName(0x03, 0x01, 0x02); got != "Mouse" {
+		t.Errorf("ClassName = %q, want Mouse", got)
+	}
+}

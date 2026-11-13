@@ -4,6 +4,7 @@ package usbfs
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 	"unsafe"
@@ -29,8 +30,17 @@ func TestEffectiveTimeoutMs(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if got := effectiveTimeoutMs(ctx); got <= 0 || got > 5000 {
+	if got := effectiveTimeoutMs(ctx); got == 0 || got > 5000 {
 		t.Errorf("5s deadline = %d, want within (0,5000]", got)
+	}
+	// A deadline beyond MaxUint32 ms (about 49.7 days) clamps instead of
+	// wrapping, which could otherwise produce 0, "wait indefinitely".
+	for _, d := range []time.Duration{50 * 24 * time.Hour, (1<<32 + 1) * time.Millisecond, 100 * 365 * 24 * time.Hour} {
+		far, cancel := context.WithTimeout(context.Background(), d)
+		if got := effectiveTimeoutMs(far); got != math.MaxUint32 {
+			t.Errorf("%v deadline = %d, want MaxUint32", d, got)
+		}
+		cancel()
 	}
 	past, cancel2 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel2()
@@ -279,5 +289,25 @@ func TestStartAsyncDurableError(t *testing.T) {
 	}
 	if err := d.StartAsync(func(*URB) {}); err == nil {
 		t.Fatal("second StartAsync returned nil after a failed start (false success)")
+	}
+}
+
+// TestControlTransferRejectsLongData checks that a data stage longer than the
+// 16-bit wLength can express is rejected rather than silently truncated.
+func TestControlTransferRejectsLongData(t *testing.T) {
+	var called bool
+	fakeIoctl(t, func(int, IoctlRequest, unsafe.Pointer) (int, error) {
+		called = true
+		return 0, nil
+	})
+	d := &DeviceDesc{fd: 7}
+	if _, err := d.ControlTransfer(context.Background(), 0x80, 0x06, 0, 0, make([]byte, 0x10000)); err == nil {
+		t.Error("a 65536-byte control transfer was accepted")
+	}
+	if called {
+		t.Error("the oversized request reached the kernel")
+	}
+	if _, err := d.ControlTransfer(context.Background(), 0x80, 0x06, 0, 0, make([]byte, 0xFFFF)); err != nil {
+		t.Errorf("a 65535-byte control transfer was rejected: %v", err)
 	}
 }

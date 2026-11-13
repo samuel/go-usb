@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"samuelks.com/usb/internal/usbfs"
 )
 
 // errnoStatus returns the bit pattern the kernel stores in a packet status field
@@ -121,5 +122,37 @@ func TestIsoTransferShareCompleterPath(t *testing.T) {
 	}
 	if !slices.Equal([]int{iso.Packets()[0].ActualLength}, []int{8}) {
 		t.Errorf("iso packet actual = %d, want 8", iso.Packets()[0].ActualLength)
+	}
+}
+
+// TestSubmitIsoValidation checks the iso-specific validation and URB setup: a
+// negative packet length and an endpoint whose direction bit disagrees with dir
+// are rejected, the URB is scheduled ISO_ASAP, and Packets returns a copy.
+func TestSubmitIsoValidation(t *testing.T) {
+	fake := &fakeDevice{}
+	h := newTestHandle(fake, false)
+	if _, err := h.SubmitIso(0x81, DirectionIn, make([]byte, 8), []int{4, -1}); err == nil {
+		t.Error("negative packet length accepted")
+	}
+	if _, err := h.SubmitIso(0x81, DirectionOut, make([]byte, 8), []int{4}); err == nil {
+		t.Error("IN endpoint with DirectionOut accepted")
+	}
+
+	tr, err := h.SubmitIso(0x81, DirectionIn, make([]byte, 8), []int{4, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.urb.Flags&usbfs.URBISOASAP == 0 {
+		t.Errorf("urb.Flags = %#x, want ISO_ASAP set", tr.urb.Flags)
+	}
+	fake.complete(tr.urb, 0, 8)
+	<-tr.Done()
+	p := tr.Packets()
+	p[0].Length = 99
+	if tr.Packets()[0].Length != 4 {
+		t.Error("Packets returned the transfer's own slice, not a copy")
+	}
+	if tr.PacketBuffer(2) != nil {
+		t.Error("PacketBuffer(2) on a two-packet transfer, want nil")
 	}
 }

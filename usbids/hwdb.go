@@ -29,6 +29,24 @@ const hwdbSignature = "KSLPHHRH"
 // children_count u8, padding[7], values_count u64.
 const hwdbNodeHeaderSize = 24
 
+// hwdbValueEntry2Size is the size of a v2 value entry: key_off u64,
+// value_off u64, filename_off u64, line_number u32, file_priority u16,
+// padding u16. A v1 entry is just the leading two offsets.
+const hwdbValueEntry2Size = 32
+
+// hwdbQueryBudget bounds the trie nodes one query may visit. A real database
+// needs a tiny fraction of it, but a crafted file whose child edges share
+// subtrees would otherwise make the glob walk take exponential time.
+const hwdbQueryBudget = 1 << 18
+
+// hwdbProp is a matched property with the provenance used to order duplicates.
+type hwdbProp struct {
+	value        string
+	filenameOff  uint64
+	lineNumber   uint32
+	filePriority uint16
+}
+
 // HWDB is udev's compiled hardware database, a fallback name source for systems
 // without usb.ids. It holds vendor and product names keyed by the
 // "usb:vVVVVpPPPP" modalias. Obtain one from LoadHWDB or ParseHWDB; the zero
@@ -88,15 +106,28 @@ func ParseHWDB(data []byte) (*HWDB, error) {
 	return h, nil
 }
 
-// Name returns a human-readable name for the vid and pid pair, combining the
-// vendor and product names where known, or "" when neither is.
-func (h *HWDB) Name(vid, pid uint16) string {
+// Vendor returns the vendor name for vid, or "" if unknown. Like usbutils, it
+// queries the modalias in uppercase hex with a trailing '*'.
+func (h *HWDB) Vendor(vid uint16) string {
 	if h == nil {
 		return ""
 	}
-	// Uppercase hex with a trailing '*', as usbutils queries it.
-	vendor := h.query(fmt.Sprintf("usb:v%04X*", vid))["ID_VENDOR_FROM_DATABASE"]
-	product := h.query(fmt.Sprintf("usb:v%04Xp%04X*", vid, pid))["ID_MODEL_FROM_DATABASE"]
+	return h.query(fmt.Sprintf("usb:v%04X*", vid))["ID_VENDOR_FROM_DATABASE"]
+}
+
+// Product returns the product name for the vid/pid pair, or "" if unknown.
+func (h *HWDB) Product(vid, pid uint16) string {
+	if h == nil {
+		return ""
+	}
+	return h.query(fmt.Sprintf("usb:v%04Xp%04X*", vid, pid))["ID_MODEL_FROM_DATABASE"]
+}
+
+// Name returns a human-readable name for the vid and pid pair, combining the
+// vendor and product names where known, or "" when neither is.
+func (h *HWDB) Name(vid, pid uint16) string {
+	vendor := h.Vendor(vid)
+	product := h.Product(vid, pid)
 	switch {
 	case vendor != "" && product != "":
 		return vendor + " " + product
@@ -121,17 +152,28 @@ func (h *HWDB) Lookup(modalias string) map[string]string {
 // glob matching when a prefix char or child edge is a wildcard. Every offset is
 // bounds-checked, so a corrupt file yields no match rather than a panic.
 func (h *HWDB) query(modalias string) map[string]string {
-	props := map[string]string{}
 	if h == nil || len(h.data) == 0 {
-		return props
+		return map[string]string{}
 	}
+	props := map[string]hwdbProp{}
+	h.search(modalias, props)
+	out := make(map[string]string, len(props))
+	for k, p := range props {
+		out[k] = p.value
+	}
+	return out
+}
+
+// search collects into props the values of every node matching modalias.
+func (h *HWDB) search(modalias string, props map[string]hwdbProp) {
+	budget := hwdbQueryBudget
 
 	off := h.nodesRootOff
 	i := 0
 	for {
 		n, ok := h.node(off)
 		if !ok {
-			return props
+			return
 		}
 		p := 0
 		if n.prefixOff != 0 {
@@ -139,11 +181,11 @@ func (h *HWDB) query(modalias string) map[string]string {
 			for p < len(prefix) {
 				c := prefix[p]
 				if c == '*' || c == '?' || c == '[' {
-					h.fnmatchNode(off, p, nil, modalias[min(i+p, len(modalias)):], props)
-					return props
+					h.fnmatchNode(off, p, nil, modalias[min(i+p, len(modalias)):], props, &budget)
+					return
 				}
 				if c != byteAt(modalias, i+p) {
-					return props
+					return
 				}
 				p++
 			}
@@ -153,18 +195,18 @@ func (h *HWDB) query(modalias string) map[string]string {
 		// A '*', '?' or '[' edge from this node starts a glob match.
 		for _, wc := range []byte{'*', '?', '['} {
 			if childOff, ok := h.childLookup(n, wc); ok {
-				h.fnmatchNode(childOff, 0, []byte{wc}, modalias[min(i, len(modalias)):], props)
+				h.fnmatchNode(childOff, 0, []byte{wc}, modalias[min(i, len(modalias)):], props, &budget)
 			}
 		}
 
 		if i >= len(modalias) {
 			h.addValues(n, props)
-			return props
+			return
 		}
 
 		childOff, ok := h.childLookup(n, modalias[i])
 		if !ok {
-			return props
+			return
 		}
 		off = childOff
 		i++
@@ -173,12 +215,13 @@ func (h *HWDB) query(modalias string) map[string]string {
 
 // fnmatchNode reconstructs the glob pattern stored in the subtree at nodeOff,
 // matches it against search, and collects the values of matching nodes. buf
-// grows by at least one byte per level, so its length cap bounds recursion even
-// for a cyclic file.
-func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, props map[string]string) {
-	if len(buf) > 4096 {
+// grows by at least one byte per level, so its length cap bounds recursion
+// depth even for a cyclic file, and budget bounds the total nodes visited.
+func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, props map[string]hwdbProp, budget *int) {
+	if len(buf) > 4096 || *budget <= 0 {
 		return
 	}
+	*budget--
 	n, ok := h.node(nodeOff)
 	if !ok {
 		return
@@ -196,7 +239,7 @@ func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, pro
 		if !ok {
 			break
 		}
-		h.fnmatchNode(childOff, 0, append(buf, ec), search, props)
+		h.fnmatchNode(childOff, 0, append(buf, ec), search, props, budget)
 	}
 
 	if n.valuesCount > 0 && fnmatch(string(buf), search) {
@@ -206,8 +249,10 @@ func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, pro
 
 // addValues copies every value entry of n into props. Keys carry a leading-space
 // prefix, which is stripped; keys with any other prefix are reserved and
-// ignored.
-func (h *HWDB) addValues(n hwdbNode, props map[string]string) {
+// ignored. With v2 entries a duplicate key keeps the higher-precedence value,
+// as sd-hwdb's hwdb_add_property does; with v1 entries the last match wins.
+func (h *HWDB) addValues(n hwdbNode, props map[string]hwdbProp) {
+	v2 := h.valueEntrySize >= hwdbValueEntry2Size
 	for v := uint64(0); v < n.valuesCount; v++ {
 		keyOff, valueOff, ok := h.valueEntry(n, v)
 		if !ok {
@@ -217,8 +262,30 @@ func (h *HWDB) addValues(n hwdbNode, props map[string]string) {
 		if len(key) == 0 || key[0] != ' ' {
 			continue
 		}
-		props[key[1:]] = h.str(valueOff)
+		prop := hwdbProp{value: h.str(valueOff)}
+		if v2 {
+			if prop.filenameOff, prop.lineNumber, prop.filePriority, ok = h.valueEntry2(n, v); !ok {
+				return
+			}
+			if old, dup := props[key[1:]]; dup && prop.lowerThan(old) {
+				continue
+			}
+		}
+		props[key[1:]] = prop
 	}
+}
+
+// lowerThan reports whether p loses to old for the same key. A zero file
+// priority marks data from before priorities existed, which is ordered by
+// filename offset instead: files were compiled in priority order, so a higher
+// offset means a higher-priority file. The line number breaks ties.
+func (p hwdbProp) lowerThan(old hwdbProp) bool {
+	if p.filePriority == 0 {
+		return p.filenameOff < old.filenameOff ||
+			(p.filenameOff == old.filenameOff && p.lineNumber < old.lineNumber)
+	}
+	return p.filePriority < old.filePriority ||
+		(p.filePriority == old.filePriority && p.lineNumber < old.lineNumber)
 }
 
 // hwdbNode is a parsed trie node header.
@@ -259,6 +326,19 @@ func (h *HWDB) valueEntry(n hwdbNode, i uint64) (keyOff, valueOff uint64, ok boo
 		return 0, 0, false
 	}
 	return binary.LittleEndian.Uint64(h.data[base:]), binary.LittleEndian.Uint64(h.data[base+8:]), true
+}
+
+// valueEntry2 returns the v2 provenance fields of n's i-th value. The caller
+// checks that the value-entry stride is at least hwdbValueEntry2Size.
+func (h *HWDB) valueEntry2(n hwdbNode, i uint64) (filenameOff uint64, lineNumber uint32, filePriority uint16, ok bool) {
+	base := n.off + h.nodeSize + uint64(n.childrenCount)*h.childEntrySize + i*h.valueEntrySize
+	if !h.inBounds(base, hwdbValueEntry2Size) {
+		return 0, 0, 0, false
+	}
+	return binary.LittleEndian.Uint64(h.data[base+16:]),
+		binary.LittleEndian.Uint32(h.data[base+24:]),
+		binary.LittleEndian.Uint16(h.data[base+28:]),
+		true
 }
 
 // childLookup binary-searches n's children (sorted by edge byte) for c.

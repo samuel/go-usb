@@ -119,12 +119,7 @@ func (h *DeviceHandle) ClaimInterface(ctx context.Context, ifaceNum int) error {
 		return ErrHandleClosed
 	}
 	if h.autoDetach {
-		if err := h.desc.DetachKernelDriverAndClaimInterface(ctx, ifaceNum); err != nil {
-			return err
-		}
-		h.claimed[ifaceNum] = struct{}{}
-		h.detached[ifaceNum] = struct{}{}
-		return nil
+		return h.detachAndClaim(ctx, ifaceNum)
 	}
 	if err := h.desc.ClaimInterface(ctx, ifaceNum); err != nil {
 		return err
@@ -155,11 +150,25 @@ func (h *DeviceHandle) DetachKernelDriverAndClaimInterface(ctx context.Context, 
 	if h.closed {
 		return ErrHandleClosed
 	}
+	return h.detachAndClaim(ctx, ifaceNum)
+}
+
+// detachAndClaim detaches any bound kernel driver and claims the interface. A
+// detach is recorded for Close to reverse only when a driver other than usbfs
+// was actually bound: reattaching an interface that had no driver would make
+// the kernel bind one the user may have deliberately unbound. The caller holds
+// h.mu.
+func (h *DeviceHandle) detachAndClaim(ctx context.Context, ifaceNum int) error {
+	// An unknown driver is treated as none, so Close never binds a driver
+	// that was not there.
+	driver, _ := h.desc.Driver(ifaceNum)
 	if err := h.desc.DetachKernelDriverAndClaimInterface(ctx, ifaceNum); err != nil {
 		return err
 	}
 	h.claimed[ifaceNum] = struct{}{}
-	h.detached[ifaceNum] = struct{}{}
+	if driver != "" && driver != "usbfs" {
+		h.detached[ifaceNum] = struct{}{}
+	}
 	return nil
 }
 
@@ -353,17 +362,21 @@ func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direc
 	if err := h.checkOpen(); err != nil {
 		return 0, err
 	}
-	return h.desc.BulkTransfer(ctx, endpoint, usbfs.Direction(dir), data)
+	addr, err := endpointAddress(endpoint, dir)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkTransferLength(len(data)); err != nil {
+		return 0, err
+	}
+	return h.desc.BulkTransfer(ctx, int(addr), usbfs.Direction(dir), data)
 }
 
 // InterruptTransfer performs a synchronous interrupt transfer on the given
 // endpoint and returns the number of bytes transferred. The transfer is bounded
 // by ctx's deadline, if any.
 func (h *DeviceHandle) InterruptTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
-	if err := h.checkOpen(); err != nil {
-		return 0, err
-	}
-	return h.desc.BulkTransfer(ctx, endpoint, usbfs.Direction(dir), data)
+	return h.BulkTransfer(ctx, endpoint, dir, data)
 }
 
 // checkOpen reports whether the handle is still open. Transfers use it so they

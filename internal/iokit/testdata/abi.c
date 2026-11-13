@@ -50,6 +50,7 @@ int main(void) {
 	VT(IOUSBInterfaceInterface650, AbortPipe);
 	VT(IOUSBInterfaceInterface650, ResetPipe);
 	VT(IOUSBInterfaceInterface650, ClearPipeStall);
+	VT(IOUSBInterfaceInterface650, ClearPipeStallBothEnds);
 	VT(IOUSBInterfaceInterface650, ReadPipe);
 	VT(IOUSBInterfaceInterface650, WritePipe);
 	VT(IOUSBInterfaceInterface650, ReadPipeAsync);

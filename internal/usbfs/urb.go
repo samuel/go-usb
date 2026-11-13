@@ -14,6 +14,10 @@ const (
 const (
 	// URBShortNotOK reports a short read (fewer bytes than requested) as an error.
 	URBShortNotOK = 0x01
+	// URBISOASAP schedules an isochronous URB at the next available frame
+	// rather than a requested start frame. Without it, EHCI and OHCI fail every
+	// later URB with -EXDEV once the stream has underrun.
+	URBISOASAP = 0x02
 	// URBZeroPacket appends a terminating zero-length packet on bulk OUT.
 	URBZeroPacket = 0x40
 )

@@ -89,6 +89,10 @@ const (
 // guards against a wedged device.
 const controlTimeoutMs = 1000
 
+// maxControlLength is the largest data stage a control transfer can carry: its
+// length travels in the 16-bit wLength field.
+const maxControlLength = 0xFFFF
+
 // Well-known CFUUID byte sequences. The plugin type UUIDs are needed as a
 // CFUUIDRef for IOCreatePlugInInterfaceForService, the interface ID UUIDs as raw
 // CFUUIDBytes for QueryInterface.
@@ -327,6 +331,9 @@ func (d *Device) startAsync() error {
 // bytes transferred. data is the optional data stage buffer, and its length is
 // the request's wLength.
 func (d *Device) Control(requestType, request byte, value, index uint16, data []byte) (int, error) {
+	if len(data) > maxControlLength {
+		return 0, fmt.Errorf("iokit: control data length %d exceeds wLength max %d", len(data), maxControlLength)
+	}
 	// The transfer is issued asynchronously and awaited on the run loop.
 	if err := d.startAsync(); err != nil {
 		return 0, err

@@ -35,9 +35,11 @@ func parseHex(s string, base, bitSize int) (uint64, error) {
 	if s == "" {
 		return 0, strconv.ErrSyntax
 	}
-	s = strings.TrimLeft(s, "0xX")
-	if s == "" {
-		return 0, nil
+	// TrimLeft("0xX") would also strip leading zero digits and accept "x12".
+	if rest, ok := strings.CutPrefix(s, "0x"); ok {
+		s = rest
+	} else {
+		s = strings.TrimPrefix(s, "0X")
 	}
 	return strconv.ParseUint(s, base, bitSize)
 }
@@ -205,8 +207,12 @@ func treeChildren(w io.Writer, parent *usb.Device, ids *usbids.IDs, depth int) {
 	}
 }
 
-// driverWithPorts appends a hub's port count to its driver name, as in "hub/4p".
+// driverWithPorts appends a hub's port count to its driver name, as in "hub/4p",
+// and names an unbound interface "[none]", as usbutils does.
 func driverWithPorts(driver string, numPorts int) string {
+	if driver == "" {
+		return "[none]"
+	}
 	if numPorts > 0 {
 		return fmt.Sprintf("%s/%dp", driver, numPorts)
 	}

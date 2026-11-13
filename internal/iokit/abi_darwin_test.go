@@ -60,6 +60,7 @@ func TestABIGolden(t *testing.T) {
 		"AbortPipe":                       vtAbortPipe,
 		"ResetPipe":                       vtResetPipe,
 		"ClearPipeStall":                  vtClearPipeStall,
+		"ClearPipeStallBothEnds":          vtClearPipeStallBothEnds,
 		"ReadPipe":                        vtReadPipe,
 		"WritePipe":                       vtWritePipe,
 		"ReadPipeAsync":                   vtReadPipeAsync,
