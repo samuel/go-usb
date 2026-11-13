@@ -32,6 +32,7 @@ int main(void) {
 	VT(IOUSBDeviceInterface500, USBDeviceClose);
 	VT(IOUSBDeviceInterface500, GetDeviceAddress);
 	VT(IOUSBDeviceInterface500, GetDeviceSpeed);
+	VT(IOUSBDeviceInterface500, GetConfigurationDescriptorPtr);
 	VT(IOUSBDeviceInterface500, GetConfiguration);
 	VT(IOUSBDeviceInterface500, SetConfiguration);
 	VT(IOUSBDeviceInterface500, ResetDevice);

@@ -6,12 +6,13 @@
 //
 // # Platform support
 //
-// Linux is fully supported. macOS supports everything except hub-port control
-// (ClaimPort/ReleasePort/HubPortInfo) and the usbfs capability and privilege
-// ioctls, which are Linux-only and absent from the macOS DeviceHandle. macOS
-// enumeration does not populate Device.Descriptor, Device.MaxPower,
-// Interface.Endpoints, or Interface.Driver; read descriptors from an open
-// handle instead.
+// Linux is fully supported. On macOS the DeviceHandle has the same methods,
+// but the kernel-driver, hub-port, privilege, and DMA-buffer ones return an
+// error wrapping ErrUnsupported. macOS enumeration fills every Device and
+// Interface field except Device.Wakeup, which IOKit does not report; an
+// Interface's Driver is the client holding it open, which may be a user
+// process ("pid N, name"), and its DevNodes are BSD names such as "disk4" and
+// serial devices such as "cu.usbmodem1101".
 //
 // # Endianness
 //

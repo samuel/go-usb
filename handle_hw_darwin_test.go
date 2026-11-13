@@ -3,10 +3,13 @@
 package usb
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -66,6 +69,10 @@ func TestHandleControlAndStrings(t *testing.T) {
 				t.Errorf("StringDescriptorASCII(%d): %v", iProduct, err)
 			} else {
 				t.Logf("opened %04x:%04x product=%q", vid, pid, s)
+				// The enumerated descriptor gives ProductString its index.
+				if ps, err := h.ProductString(ctx); err != nil || ps != s {
+					t.Errorf("ProductString = %q, %v; want %q", ps, err, s)
+				}
 			}
 		}
 		return
@@ -190,4 +197,63 @@ func TestSharedHandleControl(t *testing.T) {
 		return
 	}
 	t.Skip("no device is held open by another client")
+}
+
+// TestEnumeratedDescriptors checks the descriptor tree enumeration builds from
+// the registry against the descriptors read from each device over control
+// transfers.
+func TestEnumeratedDescriptors(t *testing.T) {
+	ctx := context.Background()
+	roots, err := NewContext().EnumerateDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, d := range allDevices(roots) {
+		if d.DevPath == "" {
+			continue
+		}
+		if d.Descriptor == nil {
+			t.Errorf("%04x:%04x: no descriptor", d.VendorID, d.ProductID)
+			continue
+		}
+		h, err := d.Open()
+		if err != nil {
+			t.Errorf("%04x:%04x: open: %v", d.VendorID, d.ProductID, err)
+			continue
+		}
+		blob := make([]byte, 18)
+		if _, err := h.ControlTransfer(ctx, 0x80, 0x06, 0x0100, 0, blob); err != nil {
+			t.Errorf("%04x:%04x: device descriptor: %v", d.VendorID, d.ProductID, err)
+			h.Close() //nolint:errcheck // test cleanup
+			continue
+		}
+		for i := range int(blob[17]) {
+			hdr := make([]byte, 9)
+			if _, err := h.ControlTransfer(ctx, 0x80, 0x06, 0x0200|uint16(i), 0, hdr); err != nil {
+				t.Errorf("%04x:%04x: config %d header: %v", d.VendorID, d.ProductID, i, err)
+				break
+			}
+			cfg := make([]byte, binary.LittleEndian.Uint16(hdr[2:]))
+			if _, err := h.ControlTransfer(ctx, 0x80, 0x06, 0x0200|uint16(i), 0, cfg); err != nil {
+				t.Errorf("%04x:%04x: config %d: %v", d.VendorID, d.ProductID, i, err)
+				break
+			}
+			blob = append(blob, cfg...)
+		}
+		h.Close() //nolint:errcheck // test cleanup
+		want, err := DecodeDescriptor(bytes.NewReader(blob))
+		if err != nil {
+			t.Errorf("%04x:%04x: decode: %v", d.VendorID, d.ProductID, err)
+			continue
+		}
+		if !reflect.DeepEqual(d.Descriptor, want) {
+			t.Errorf("%04x:%04x: enumerated descriptor differs from the device's:\n got %+v\nwant %+v", d.VendorID, d.ProductID, d.Descriptor, want)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Skip("no devices")
+	}
+	t.Logf("checked %d devices", checked)
 }

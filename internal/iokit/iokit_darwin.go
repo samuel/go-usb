@@ -10,14 +10,28 @@ import (
 )
 
 // Node is one entry in the enumerated IOUSB registry tree, either a host
-// controller, which is a root, or an IOUSBHostDevice. Properties and Interfaces
-// hold decoded IORegistry properties; Children holds nested device subtrees.
+// controller, which is a root, or an IOUSBHostDevice. Properties holds its
+// decoded IORegistry properties; Children holds nested device subtrees.
 type Node struct {
 	Properties   map[string]any
-	Interfaces   []map[string]any
+	Interfaces   []InterfaceNode
 	Children     []*Node
 	ClassName    string
 	IsController bool
+	// ConfigDescriptors holds each configuration descriptor, by index, as
+	// received from the bus. It is nil for a controller or when unreadable.
+	ConfigDescriptors [][]byte
+	// NumPorts is the number of downstream ports, 0 for a device that is not
+	// a hub.
+	NumPorts int
+}
+
+// InterfaceNode is an IOUSBHostInterface of a device's active configuration.
+type InterfaceNode struct {
+	Properties map[string]any
+	// DevNodes lists the device nodes published below the interface, without
+	// the /dev/ prefix, such as "disk4" or "cu.usbmodem1101".
+	DevNodes []string
 }
 
 var (
@@ -75,7 +89,13 @@ func load() error {
 		purego.RegisterLibFunc(&cfUUIDGetConstantUUIDWithBytes, cf, "CFUUIDGetConstantUUIDWithBytes")
 		initUUIDs()
 		registerHotplug(io)
-		loadErr = registerAsync(cf)
+		if loadErr = registerAsync(cf); loadErr != nil {
+			return
+		}
+		// After registerAsync, which binds the CFString constructor.
+		if err := registerRegistry(cf, io); err != nil {
+			loadErr = fmt.Errorf("iokit: %w", err)
+		}
 	})
 	return loadErr
 }
@@ -115,6 +135,7 @@ func Enumerate() ([]*Node, error) {
 			ClassName:    classOf(ctrl),
 			IsController: true,
 			Children:     walkDevices(ctrl),
+			NumPorts:     countPorts(ctrl),
 		})
 		ioObjectRelease(ctrl)
 	}
@@ -137,11 +158,15 @@ func walkDevices(parent uint32) []*Node {
 			break
 		}
 		if ioObjectConformsTo(child, "IOUSBHostDevice") {
+			props := propsOf(child)
+			numConfigs, _ := props["bNumConfigurations"].(int64)
 			devs = append(devs, &Node{
-				Properties: propsOf(child),
-				ClassName:  classOf(child),
-				Interfaces: collectInterfaces(child),
-				Children:   walkDevices(child),
+				Properties:        props,
+				ClassName:         classOf(child),
+				Interfaces:        collectInterfaces(child),
+				Children:          walkDevices(child),
+				ConfigDescriptors: readConfigDescriptors(child, int(numConfigs)),
+				NumPorts:          countPorts(child),
 			})
 		}
 		ioObjectRelease(child)
@@ -149,26 +174,14 @@ func walkDevices(parent uint32) []*Node {
 	return devs
 }
 
-// collectInterfaces returns the decoded properties of dev's IOUSBHostInterface
-// children.
-func collectInterfaces(dev uint32) []map[string]any {
-	var iter uint32
-	if ioRegistryEntryGetChildIterator(dev, kIOServicePlane, &iter) != kernSuccess {
-		return nil
-	}
-	defer ioObjectRelease(iter)
-
-	var ifaces []map[string]any
-	for {
-		child := ioIteratorNext(iter)
-		if child == 0 {
-			break
-		}
+// collectInterfaces returns dev's IOUSBHostInterface children.
+func collectInterfaces(dev uint32) []InterfaceNode {
+	var ifaces []InterfaceNode
+	eachChild(dev, kIOServicePlane, func(child uint32) {
 		if ioObjectConformsTo(child, "IOUSBHostInterface") {
-			ifaces = append(ifaces, propsOf(child))
+			ifaces = append(ifaces, InterfaceNode{Properties: propsOf(child), DevNodes: devNodes(child)})
 		}
-		ioObjectRelease(child)
-	}
+	})
 	return ifaces
 }
 

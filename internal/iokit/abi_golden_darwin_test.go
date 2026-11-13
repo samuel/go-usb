@@ -10,17 +10,18 @@ var goldenPlugInVtable = map[string]int{
 
 // goldenDeviceVtable holds IOUSBDeviceInterface500 method indices.
 var goldenDeviceVtable = map[string]int{
-	"CreateDeviceAsyncEventSource": 4,
-	"USBDeviceOpen":                8,
-	"USBDeviceClose":               9,
-	"GetDeviceAddress":             16,
-	"GetDeviceSpeed":               18,
-	"GetConfiguration":             22,
-	"SetConfiguration":             23,
-	"ResetDevice":                  25,
-	"CreateInterfaceIterator":      28,
-	"DeviceRequestAsyncTO":         31,
-	"USBDeviceAbortPipeZero":       33,
+	"CreateDeviceAsyncEventSource":  4,
+	"USBDeviceOpen":                 8,
+	"USBDeviceClose":                9,
+	"GetDeviceAddress":              16,
+	"GetDeviceSpeed":                18,
+	"GetConfigurationDescriptorPtr": 21,
+	"GetConfiguration":              22,
+	"SetConfiguration":              23,
+	"ResetDevice":                   25,
+	"CreateInterfaceIterator":       28,
+	"DeviceRequestAsyncTO":          31,
+	"USBDeviceAbortPipeZero":        33,
 }
 
 // goldenInterfaceVtable holds IOUSBInterfaceInterface650 method indices.

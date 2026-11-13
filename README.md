@@ -126,7 +126,12 @@ for _, d := range devices {
 Each enumerated `*Device` carries its sysfs metadata — parsed `Descriptor` tree,
 power/`Wakeup`, `MaxPowerMilliAmps`, and per-`Interface` `Endpoints`, bound
 `Driver`, and associated `DevNodes` (e.g. `ttyUSB0`, `sound/card1`, storage block
-devices). `Name` resolves a "vendor product" display name the way usbutils
+devices). macOS fills the same fields from the IOKit registry, except `Wakeup`:
+the descriptor tree comes from the registry's device-descriptor properties plus
+the configuration descriptors IOKit caches (no I/O to the device), `Driver` is
+the client holding the interface open (a driver, or `pid N, name` for a user
+process), and `DevNodes` are BSD names (`disk4`, `en8`) and serial devices
+(`cu.usbmodem1101`). `Name` resolves a "vendor product" display name the way usbutils
 does: the vendor and the product are each taken from the first `NameSource`
 that knows them (both `*usbids.IDs` and `*usbids.HWDB` implement it), each
 falling back to the device's own manufacturer or product string. `cmd/lsusb -v`

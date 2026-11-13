@@ -78,15 +78,16 @@ const (
 	vtRelease        = 3
 
 	// IOUSBDeviceInterface method indices.
-	vtCreateDeviceAsyncEventSource = 4
-	vtUSBDeviceOpen                = 8
-	vtUSBDeviceClose               = 9
-	vtGetDeviceAddress             = 16
-	vtGetDeviceSpeed               = 18
-	vtGetConfiguration             = 22
-	vtSetConfiguration             = 23
-	vtResetDevice                  = 25
-	vtCreateInterfaceIterator      = 28
+	vtCreateDeviceAsyncEventSource  = 4
+	vtUSBDeviceOpen                 = 8
+	vtUSBDeviceClose                = 9
+	vtGetDeviceAddress              = 16
+	vtGetDeviceSpeed                = 18
+	vtGetConfigurationDescriptorPtr = 21
+	vtGetConfiguration              = 22
+	vtSetConfiguration              = 23
+	vtResetDevice                   = 25
+	vtCreateInterfaceIterator       = 28
 
 	// vtDeviceRequestAsyncTO is the asynchronous, timeout-bearing control request.
 	// Control transfers use it and wait on the run loop for the completion,
@@ -194,31 +195,6 @@ func createPluginInterface(service uint32, plugInType uintptr, iid [16]byte) (un
 		return nil, fmt.Errorf("iokit: QueryInterface failed: HRESULT %#x", uint32(hr))
 	}
 	return iface, nil
-}
-
-// findServiceByLocationID returns the io_service_t for the IOUSBHostDevice with
-// the given locationID, or 0 if none matches. The caller must release it.
-func findServiceByLocationID(loc uint32) uint32 {
-	matching := ioServiceMatching("IOUSBHostDevice")
-	if matching == 0 {
-		return 0
-	}
-	var iter uint32
-	if ioServiceGetMatchingServices(0, matching, &iter) != kernSuccess {
-		return 0
-	}
-	defer ioObjectRelease(iter)
-	for {
-		svc := ioIteratorNext(iter)
-		if svc == 0 {
-			return 0
-		}
-		props := propsOf(svc)
-		if v, ok := props["locationID"].(int64); ok && uint32(v) == loc {
-			return svc // caller releases
-		}
-		ioObjectRelease(svc)
-	}
 }
 
 // ioUSBDevRequestTO mirrors IOUSBDevRequestTO, the timeout-bearing form of
@@ -484,9 +460,9 @@ func (d *Device) InterfaceOwner(ifaceNum int) (string, error) {
 		return "", fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
 	}
 	defer ioObjectRelease(svc)
-	for _, p := range collectInterfaces(svc) {
-		if n, ok := p["bInterfaceNumber"].(int64); ok && n == int64(ifaceNum) {
-			owner, _ := p["UsbExclusiveOwner"].(string)
+	for _, in := range collectInterfaces(svc) {
+		if n, ok := in.Properties["bInterfaceNumber"].(int64); ok && n == int64(ifaceNum) {
+			owner, _ := in.Properties["UsbExclusiveOwner"].(string)
 			return owner, nil
 		}
 	}

@@ -1,7 +1,10 @@
 package usb
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"log/slog"
 
 	"samuelks.com/usb/internal/iokit"
 )
@@ -41,7 +44,7 @@ func buildController(c *iokit.Node) *Device {
 	for _, child := range c.Children {
 		d.Children = append(d.Children, buildDevice(child, d.BusNum))
 	}
-	d.NumPorts = len(d.Children)
+	d.NumPorts = c.NumPorts
 	return d
 }
 
@@ -67,8 +70,20 @@ func buildDevice(n *iokit.Node, busNum int) *Device {
 		// which Open uses to re-find the IOKit service.
 		DevPath: fmt.Sprintf("iokit://%d", loc),
 	}
-	for _, ip := range n.Interfaces {
-		d.Interfaces = append(d.Interfaces, buildInterface(ip))
+	d.Descriptor = buildDescriptor(p, n.ConfigDescriptors)
+	active, _ := d.ConfigDescriptorByValue(uint8(propInt(p, "kUSBCurrentConfiguration")))
+	if active != nil {
+		// bMaxPower is in 8mA units at SuperSpeed and above, 2mA below.
+		unit := 2
+		if propInt(p, "Device Speed") >= 3 {
+			unit = 8
+		}
+		d.MaxPowerMilliAmps = int(active.MaxPower) * unit
+		d.MaxPower = fmt.Sprintf("%dmA", d.MaxPowerMilliAmps)
+		d.NumInterfaces = int(active.NumInterfaces)
+	}
+	for _, in := range n.Interfaces {
+		d.Interfaces = append(d.Interfaces, buildInterface(in, active))
 	}
 	if d.NumInterfaces == 0 {
 		d.NumInterfaces = len(d.Interfaces)
@@ -76,24 +91,87 @@ func buildDevice(n *iokit.Node, busNum int) *Device {
 	for _, child := range n.Children {
 		d.Children = append(d.Children, buildDevice(child, busNum))
 	}
-	// A device with downstream children is a hub. IOKit does not report its port
-	// count, so approximate it with the number of connected children.
-	if len(d.Children) > 0 {
-		d.NumPorts = len(d.Children)
-	}
+	d.NumPorts = n.NumPorts
 	return d
 }
 
-// buildInterface converts an IOUSBHostInterface property map to an Interface.
-// Endpoints are left empty: IOKit does not expose them as registry entries.
-func buildInterface(p map[string]any) *Interface {
-	return &Interface{
+// buildDescriptor builds the device's descriptor tree from its device
+// descriptor fields, which the registry holds as properties, followed by its
+// configuration descriptors. It returns nil if the result does not decode.
+func buildDescriptor(p map[string]any, configs [][]byte) *Descriptor {
+	blob := []byte{
+		18, 0x01, // bLength, bDescriptorType DEVICE
+		0, 0, // bcdUSB
+		byte(propInt(p, "bDeviceClass")),
+		byte(propInt(p, "bDeviceSubClass")),
+		byte(propInt(p, "bDeviceProtocol")),
+		byte(propInt(p, "bMaxPacketSize0")),
+		0, 0, 0, 0, 0, 0, // idVendor, idProduct, bcdDevice
+		byte(propInt(p, "iManufacturer")),
+		byte(propInt(p, "iProduct")),
+		byte(propInt(p, "iSerialNumber")),
+		byte(propInt(p, "bNumConfigurations")),
+	}
+	binary.LittleEndian.PutUint16(blob[2:], uint16(propInt(p, "bcdUSB")))
+	binary.LittleEndian.PutUint16(blob[8:], uint16(propInt(p, "idVendor")))
+	binary.LittleEndian.PutUint16(blob[10:], uint16(propInt(p, "idProduct")))
+	binary.LittleEndian.PutUint16(blob[12:], uint16(propInt(p, "bcdDevice")))
+	for _, c := range configs {
+		blob = append(blob, c...)
+	}
+	desc, err := DecodeDescriptor(bytes.NewReader(blob))
+	if err != nil {
+		slog.Warn("usb: failed to decode descriptors", "locationID", propInt(p, "locationID"), "err", err)
+		return nil
+	}
+	return desc
+}
+
+// buildInterface converts an IOUSBHostInterface node to an Interface, taking
+// its endpoints from the active configuration descriptor, when known. Driver
+// is the client holding the interface open: a driver's name or "pid N, name".
+func buildInterface(n iokit.InterfaceNode, active *ConfigurationDescriptor) *Interface {
+	p := n.Properties
+	in := &Interface{
 		Number:       propInt(p, "bInterfaceNumber"),
 		Class:        InterfaceClass(propInt(p, "bInterfaceClass")),
 		SubClass:     propInt64(p, "bInterfaceSubClass"),
 		Protocol:     propInt64(p, "bInterfaceProtocol"),
 		NumEndpoints: propInt(p, "bNumEndpoints"),
+		Driver:       propString(p, "UsbExclusiveOwner"),
+		DevNodes:     n.DevNodes,
 	}
+	if alt := altSetting(active, in.Number, propInt(p, "bAlternateSetting")); alt != nil {
+		for _, ep := range alt.Endpoints {
+			in.Endpoints = append(in.Endpoints, &Endpoint{
+				Address:       ep.EndpointAddress,
+				Attributes:    ep.Attributes,
+				MaxPacketSize: ep.MaxPacketSize,
+				Interval:      ep.Interval,
+				Type:          endpointTypeNames[ep.Attributes&0x03],
+			})
+		}
+	}
+	return in
+}
+
+// endpointTypeNames maps bmAttributes' transfer type bits to the names sysfs
+// uses.
+var endpointTypeNames = [4]string{"Control", "Isoc", "Bulk", "Interrupt"}
+
+// altSetting returns the given alternate setting of an interface in cfg, or nil.
+func altSetting(cfg *ConfigurationDescriptor, number, alt int) *InterfaceDescriptor {
+	if cfg == nil {
+		return nil
+	}
+	for _, ci := range cfg.Interfaces {
+		for _, a := range ci.AltSettings {
+			if int(a.InterfaceNumber) == number && int(a.AlternateSetting) == alt {
+				return a
+			}
+		}
+	}
+	return nil
 }
 
 // speedString maps the "Device Speed" property to a Mbit/s string, or "" when it
