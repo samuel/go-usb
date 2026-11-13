@@ -86,8 +86,8 @@ type Interface struct {
 }
 
 // OpenInterface opens the interface with the given bInterfaceNumber on the device
-// and discovers its pipes. It returns ErrExclusiveAccess when a kernel driver
-// already owns the interface.
+// and discovers its pipes. When a kernel driver already owns the interface the
+// error matches usb's ErrAccess.
 func (d *Device) OpenInterface(number int) (*Interface, error) {
 	req := ioUSBFindInterfaceRequest{
 		bInterfaceClass:    kIOUSBFindInterfaceDontCare,

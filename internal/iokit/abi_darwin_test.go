@@ -106,7 +106,10 @@ func TestABIGolden(t *testing.T) {
 	checkGolden(t, "IOReturn", goldenIOReturn, map[string]uint32{
 		"kIOReturnSuccess":          ReturnSuccess,
 		"kIOReturnNoDevice":         ReturnNoDevice,
+		"kIOReturnNotPrivileged":    ReturnNotPrivileged,
 		"kIOReturnExclusiveAccess":  ReturnExclusiveAccess,
+		"kIOReturnBusy":             ReturnBusy,
+		"kIOReturnNotPermitted":     ReturnNotPermitted,
 		"kIOReturnTimeout":          ReturnTimeout,
 		"kIOReturnUnderrun":         ReturnUnderrun,
 		"kIOReturnOverrun":          ReturnOverrun,

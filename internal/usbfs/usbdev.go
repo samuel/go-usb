@@ -5,6 +5,7 @@ package usbfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"samuelks.com/usb/internal/usberr"
 )
 
 type USBFSSpeed int
@@ -72,10 +74,15 @@ type DeviceDesc struct {
 	disconnected bool
 }
 
+// OpenDevice opens the usbfs device node at path. A missing node, the device
+// having gone, reports usb's ErrNoDevice; a permission failure, ErrAccess.
 func OpenDevice(path string) (*DeviceDesc, error) {
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, &errnoError{errno: unix.ENOENT, sentinel: usberr.ErrNoDevice}
+	}
 	if err != nil {
-		return nil, err
+		return nil, Errno(err)
 	}
 	return &DeviceDesc{
 		fd:       fd,
@@ -146,7 +153,7 @@ func (d *DeviceDesc) Driver(ifno int) (string, error) {
 		Interface: uint32(ifno),
 	}
 	_, err := ioctl(d.fd, USBDEVFS_GETDRIVER, unsafe.Pointer(&drv))
-	if err == unix.ENODATA { // no driver bound
+	if errors.Is(err, unix.ENODATA) { // no driver bound
 		return "", nil
 	} else if err != nil {
 		return "", fmt.Errorf("usb: failed to get driver: %w", err)

@@ -114,8 +114,7 @@ func (t *IsoTransfer) complete(result uint32, packets []iokit.IsoResult) {
 			t.packets[i].Status = TransferCancelled
 		}
 	}
-	t.status = statusFromIOReturn(result)
-	t.err = statusError(t.status)
+	t.status, t.err = t.h.ioResult(result)
 	close(t.done)
 	t.mu.Unlock()
 
@@ -127,7 +126,7 @@ func (t *IsoTransfer) complete(result uint32, packets []iokit.IsoResult) {
 // Done is closed when the transfer completes.
 func (t *IsoTransfer) Done() <-chan struct{} { return t.done }
 
-// Status returns the overall completion status. It is valid only after Done is
+// Status returns the overall completion status, TransferPending until Done is
 // closed.
 func (t *IsoTransfer) Status() TransferStatus {
 	t.mu.Lock()

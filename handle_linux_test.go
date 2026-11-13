@@ -21,11 +21,14 @@ type fakeDevice struct {
 
 	releaseErr map[int]error
 	attachErr  map[int]error
-	closeErr   error
-	speed      usbfs.USBFSSpeed
-	caps       uint32
-	driver     string
-	driverErr  error
+	// releaseKills makes ReleaseInterface complete pending URBs with
+	// -ESHUTDOWN, as the kernel kills an interface's URBs on release.
+	releaseKills bool
+	closeErr     error
+	speed        usbfs.USBFSSpeed
+	caps         uint32
+	driver       string
+	driverErr    error
 
 	// device-management fakery
 	connectDevNum   uint32
@@ -176,6 +179,12 @@ func (f *fakeDevice) record(s string) { f.ops = append(f.ops, s) }
 // does once the kernel has released them.
 func (f *fakeDevice) Close() error {
 	f.record("close")
+	f.completePending(-int32(unix.ECONNRESET))
+	return f.closeErr
+}
+
+// completePending completes every pending URB with status.
+func (f *fakeDevice) completePending(status int32) {
 	f.pmu.Lock()
 	pending := make([]*usbfs.URB, 0, len(f.pending))
 	for u := range f.pending {
@@ -183,9 +192,8 @@ func (f *fakeDevice) Close() error {
 	}
 	f.pmu.Unlock()
 	for _, u := range pending {
-		f.complete(u, -int32(unix.ECONNRESET), 0)
+		f.complete(u, status, 0)
 	}
-	return f.closeErr
 }
 
 func (f *fakeDevice) ClaimInterface(_ context.Context, n int) error {
@@ -195,6 +203,9 @@ func (f *fakeDevice) ClaimInterface(_ context.Context, n int) error {
 
 func (f *fakeDevice) ReleaseInterface(_ context.Context, n int) error {
 	f.record(fmt.Sprintf("release:%d", n))
+	if f.releaseKills {
+		f.completePending(-int32(unix.ESHUTDOWN))
+	}
 	return f.releaseErr[n]
 }
 

@@ -80,7 +80,10 @@ var goldenFieldOffsets = map[string]uintptr{
 var goldenIOReturn = map[string]uint32{
 	"kIOReturnSuccess":          0x00000000,
 	"kIOReturnNoDevice":         0xe00002c0,
+	"kIOReturnNotPrivileged":    0xe00002c1,
 	"kIOReturnExclusiveAccess":  0xe00002c5,
+	"kIOReturnBusy":             0xe00002d5,
+	"kIOReturnNotPermitted":     0xe00002e2,
 	"kIOReturnTimeout":          0xe00002d6,
 	"kIOReturnUnderrun":         0xe00002e7,
 	"kIOReturnOverrun":          0xe00002e8,

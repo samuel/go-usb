@@ -74,8 +74,8 @@ func TestSyncReadDoesNotBlockHandle(t *testing.T) {
 	}
 	select {
 	case err := <-errc:
-		if err == nil {
-			t.Error("the blocked read completed without error after Close")
+		if !errors.Is(err, ErrHandleClosed) {
+			t.Errorf("the blocked read ended by Close = %v, want ErrHandleClosed", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not end the blocked sync read")

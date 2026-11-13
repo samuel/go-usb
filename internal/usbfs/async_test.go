@@ -44,9 +44,9 @@ func newFakeKernel(t *testing.T) (*fakeKernel, *DeviceDesc) {
 		}
 	})
 	k.fill()
-	orig := ioctl
-	t.Cleanup(func() { ioctl = orig })
-	ioctl = k.ioctl
+	orig := sysIoctl
+	t.Cleanup(func() { sysIoctl = orig })
+	sysIoctl = k.ioctl
 	return k, &DeviceDesc{fd: k.w, epfd: -1, evfd: -1, inflight: map[*URB]struct{}{}}
 }
 

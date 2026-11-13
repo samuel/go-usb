@@ -28,7 +28,7 @@ func NewISOURB(n int) (urb *URB, descs []ISOPacketDesc, backing []uint64) {
 	base := unsafe.Pointer(&backing[0])
 	urb = (*URB)(base)
 	if n > 0 {
-		descs = unsafe.Slice((*ISOPacketDesc)(unsafe.Pointer(uintptr(base)+uintptr(urbSize))), n)
+		descs = unsafe.Slice((*ISOPacketDesc)(unsafe.Add(base, urbSize)), n)
 	}
 	return urb, descs, backing
 }

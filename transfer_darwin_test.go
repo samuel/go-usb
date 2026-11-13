@@ -1,6 +1,8 @@
 package usb
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"samuelks.com/usb/internal/iokit"
@@ -31,5 +33,48 @@ func TestStatusFromIOReturn(t *testing.T) {
 		if got := statusFromIOReturn(tt.result); got != tt.want {
 			t.Errorf("statusFromIOReturn(%s %#x) = %v, want %v", tt.name, tt.result, got, tt.want)
 		}
+	}
+}
+
+// IOReturn codes match the public sentinels, so callers never need iokit.
+func TestReturnErrorSentinels(t *testing.T) {
+	cases := []struct {
+		code uint32
+		want error
+	}{
+		{iokit.ReturnNoDevice, ErrNoDevice},
+		{iokit.ReturnNotResponding, ErrNoDevice},
+		{iokit.ReturnExclusiveAccess, ErrAccess},
+		{iokit.ReturnNotPrivileged, ErrAccess},
+		{iokit.ReturnNotPermitted, ErrAccess},
+		{iokit.ReturnBusy, ErrBusy},
+		{iokit.ReturnTimeout, ErrTimeout},
+		{iokit.USBTransactionTimeout, ErrTimeout},
+		{iokit.USBPipeStalled, ErrTransferStall},
+		{iokit.USBHostPipeStalled, ErrTransferStall},
+	}
+	for _, tc := range cases {
+		if err := error(iokit.ReturnError(tc.code)); !errors.Is(err, tc.want) {
+			t.Errorf("ReturnError(%#x) = %v, want %v", tc.code, err, tc.want)
+		}
+	}
+	if errors.Unwrap(iokit.ReturnError(iokit.ReturnOverrun)) != nil {
+		t.Error("an unmapped IOReturn unwrapped to a sentinel")
+	}
+}
+
+// A transfer aborted by Close reports ErrHandleClosed; one the caller cancels
+// reports context.Canceled.
+func TestIOResultClosing(t *testing.T) {
+	var h DeviceHandle
+	if _, err := h.ioResult(iokit.ReturnAborted); !errors.Is(err, context.Canceled) {
+		t.Errorf("aborted = %v, want context.Canceled", err)
+	}
+	if status, err := h.ioResult(iokit.USBPipeStalled); status != TransferStall || !errors.Is(err, ErrTransferStall) {
+		t.Errorf("stall = (%v, %v), want ErrTransferStall", status, err)
+	}
+	h.closing.Store(true)
+	if _, err := h.ioResult(iokit.ReturnAborted); !errors.Is(err, ErrHandleClosed) {
+		t.Errorf("aborted while closing = %v, want ErrHandleClosed", err)
 	}
 }

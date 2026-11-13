@@ -111,14 +111,24 @@ func (t *Transfer) complete(result uint32, n int) {
 	}
 	t.completed = true
 	t.n = n
-	t.status = statusFromIOReturn(result)
-	t.err = statusError(t.status)
+	t.status, t.err = t.h.ioResult(result)
 	close(t.done)
 	t.mu.Unlock()
 
 	t.h.amu.Lock()
 	delete(t.h.inflight, t)
 	t.h.amu.Unlock()
+}
+
+// ioResult maps an IOKit completion code to the transfer's status and error. A
+// transfer aborted by Close reports ErrHandleClosed.
+func (h *DeviceHandle) ioResult(result uint32) (TransferStatus, error) {
+	status := statusFromIOReturn(result)
+	var cause error
+	if status != TransferCompleted {
+		cause = iokit.ReturnError(result)
+	}
+	return status, statusError(status, h.closing.Load(), cause)
 }
 
 // statusFromIOReturn maps an IOKit completion code to a TransferStatus.
@@ -145,7 +155,7 @@ func statusFromIOReturn(result uint32) TransferStatus {
 // error, or after cancellation.
 func (t *Transfer) Done() <-chan struct{} { return t.done }
 
-// Status returns the completion status. It is valid only after Done is closed.
+// Status returns the completion status, TransferPending until Done is closed.
 func (t *Transfer) Status() TransferStatus {
 	t.mu.Lock()
 	defer t.mu.Unlock()

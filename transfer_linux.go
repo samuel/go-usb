@@ -41,7 +41,7 @@ func (t *baseTransfer) Done() <-chan struct{} {
 	return t.done
 }
 
-// Status returns the completion status. Only valid after Done is closed.
+// Status returns the completion status, TransferPending until Done is closed.
 func (t *baseTransfer) Status() TransferStatus {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -237,6 +237,22 @@ func statusFromURB(status int32) TransferStatus {
 	}
 }
 
+// urbResult maps a kernel URB status to the transfer's status and error. A
+// transfer killed by Close, which the kernel may report as a disconnect when
+// releasing its interface kills it, is cancelled with ErrHandleClosed.
+func (h *DeviceHandle) urbResult(urbStatus int32) (TransferStatus, error) {
+	status := statusFromURB(urbStatus)
+	closing := h.closing.Load()
+	if closing && status == TransferNoDevice {
+		status = TransferCancelled
+	}
+	var cause error
+	if urbStatus != 0 {
+		cause = unix.Errno(-urbStatus)
+	}
+	return status, statusError(status, closing, cause)
+}
+
 // complete records the result and closes Done. It is idempotent: a natural reap
 // can race a Close or disconnect drain, and only the first call wins.
 func (t *Transfer) complete(u *usbfs.URB) {
@@ -247,8 +263,7 @@ func (t *Transfer) complete(u *usbfs.URB) {
 	}
 	t.completed = true
 	t.n = int(u.ActualLength)
-	t.status = statusFromURB(u.Status)
-	t.err = statusError(t.status)
+	t.status, t.err = t.handle.urbResult(u.Status)
 	t.handle.putURB(t.urb)
 	t.urb = nil
 	close(t.done)

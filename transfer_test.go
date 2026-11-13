@@ -1,6 +1,8 @@
 package usb
 
 import (
+	"context"
+	"errors"
 	"math"
 	"testing"
 )
@@ -82,5 +84,38 @@ func TestCheckTransferLength(t *testing.T) {
 		if err := checkTransferLength(maxTransferLength + 1); err == nil {
 			t.Error("length over MaxInt32 accepted")
 		}
+	}
+}
+
+func TestStatusError(t *testing.T) {
+	cause := errors.New("cause")
+	cases := []struct {
+		status  TransferStatus
+		closing bool
+		want    error
+	}{
+		{TransferCancelled, false, context.Canceled},
+		{TransferCancelled, true, ErrHandleClosed},
+		{TransferStall, false, ErrTransferStall},
+		{TransferOverflow, false, ErrTransferOverflow},
+		{TransferNoDevice, false, ErrNoDevice},
+		{TransferTimedOut, false, ErrTimeout},
+		{TransferError, false, ErrTransferError},
+	}
+	for _, tc := range cases {
+		err := statusError(tc.status, tc.closing, cause)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("statusError(%v, %v) = %v, want %v", tc.status, tc.closing, err, tc.want)
+		}
+		if tc.status != TransferCancelled && !errors.Is(err, cause) {
+			t.Errorf("statusError(%v) = %v, does not wrap its cause", tc.status, err)
+		}
+	}
+	if err := statusError(TransferCompleted, true, nil); err != nil {
+		t.Errorf("statusError(completed) = %v, want nil", err)
+	}
+	var zero TransferStatus
+	if zero != TransferPending || zero.String() != "pending" {
+		t.Errorf("zero TransferStatus = %v, want pending", zero)
 	}
 }

@@ -20,8 +20,8 @@ isochronous transfers, bulk streams, hotplug via netlink uevents, device
 management (reset, configuration, kernel-driver attach/detach, hub-port and
 drop-privileges ioctls), lsusb-style enumeration/naming (endpoints, associated
 device nodes, power/wakeup, qualified `usb.ids` class names, with a udev hwdb name
-fallback when `usb.ids` is absent), and buffer pooling / zero-copy DMA buffers.
-Still open: typed `errno` errors.
+fallback when `usb.ids` is absent), buffer pooling / zero-copy DMA buffers, and typed errors shared by both
+platforms.
 
 ## Feature parity with libusb
 
@@ -54,7 +54,7 @@ Still open: typed `errno` errors.
 | macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Only hub-port/capability ioctls pending |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
-| Typed error codes | ✗ pending (`errno` is wrapped but not yet a typed set) |
+| Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
 
 ## Requirements
 
@@ -77,7 +77,7 @@ Still open: typed `errno` errors.
   special permissions. Device I/O uses IOUSBLib's CFPlugIn interfaces; opening a
   device for control transfers usually works, but **claiming an interface** (for
   bulk/interrupt) requires that interface not be owned exclusively by a macOS
-  kernel driver, otherwise it fails with an exclusive-access error. Transfers,
+  kernel driver, otherwise it fails with `usb.ErrAccess`. Transfers,
   synchronous and asynchronous, complete on a dedicated CFRunLoop thread and
   honor `ctx` cancellation and deadlines; IOUSBLib calls are serialized, but no
   transfer holds the handle while it waits, so IN and OUT run concurrently. **Isochronous
@@ -167,6 +167,25 @@ transfers carry at most 65535 data bytes (`wLength`), and asynchronous transfers
 at most `math.MaxInt32`. After a stall, recover an endpoint with
 `h.ClearHalt(ctx, endpoint)`, which clears the halt on both the host and the
 device, or `h.ResetEndpoint(ctx, endpoint)`.
+
+### Errors
+
+Failures match the same sentinels with `errors.Is` on every platform:
+
+| Error | Meaning |
+|---|---|
+| `ErrNoDevice` | the device was disconnected |
+| `ErrTimeout` | the kernel or device timed out |
+| `ErrBusy` | the resource is in use, e.g. an interface claimed elsewhere |
+| `ErrAccess` | permission denied, or (macOS) the device or interface is held exclusively |
+| `ErrTransferStall` | the endpoint stalled |
+| `ErrTransferOverflow` | the device sent more than the buffer holds |
+| `ErrHandleClosed` | the handle was closed, including transfers that `Close` ended |
+| `context.Canceled` / `DeadlineExceeded` | the transfer's `ctx` ended it |
+
+On Linux the kernel's errno is wrapped too, so `errors.Is(err, unix.EPIPE)` still
+works. `Close` after an unplug returns nil. `Transfer.Status` is
+`TransferPending` until the transfer completes.
 
 ### Asynchronous transfers
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"samuelks.com/usb/internal/usbfs"
 )
@@ -90,6 +91,10 @@ type DeviceHandle struct {
 	claimed  map[int]struct{} // interfaces to release on Close
 	detached map[int]struct{} // interfaces whose driver to reattach on Close
 	closed   bool
+
+	// closing is set when Close begins, so the transfers it ends report
+	// ErrHandleClosed. Completions read it without taking mu, which Close holds.
+	closing atomic.Bool
 
 	// fdMu counts the device fd's users that run outside mu (Cancel, stream
 	// and DMA buffer setup). Each holds a read lock across its ioctl; Close
@@ -472,8 +477,10 @@ func (h *DeviceHandle) FreeDMABuffer(b []byte) error {
 }
 
 // Close releases every interface the handle claimed, reattaches every kernel
-// driver it detached, and closes the device. It is idempotent and best-effort:
-// it continues past errors, always closes the device, and joins the errors.
+// driver it detached, and closes the device. Transfers still in flight complete
+// with ErrHandleClosed. It is idempotent and best-effort: it continues past
+// errors, always closes the device, and joins the errors. Release and reattach
+// failures caused by the device having been unplugged are not errors.
 func (h *DeviceHandle) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -481,6 +488,7 @@ func (h *DeviceHandle) Close() error {
 		return nil
 	}
 	h.closed = true
+	h.closing.Store(true)
 
 	// Reject new async submits; the Close below drains and completes the
 	// in-flight ones.
@@ -491,14 +499,14 @@ func (h *DeviceHandle) Close() error {
 	var errs []error
 	// Release before reattach so the kernel driver is free to rebind.
 	for ifaceNum := range h.claimed {
-		if err := h.desc.ReleaseInterface(context.Background(), ifaceNum); err != nil {
+		if err := h.desc.ReleaseInterface(context.Background(), ifaceNum); err != nil && !errors.Is(err, ErrNoDevice) {
 			errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", ifaceNum, err))
 			continue
 		}
 		delete(h.claimed, ifaceNum)
 	}
 	for ifaceNum := range h.detached {
-		if err := h.desc.AttachKernelDriver(context.Background(), ifaceNum); err != nil {
+		if err := h.desc.AttachKernelDriver(context.Background(), ifaceNum); err != nil && !errors.Is(err, ErrNoDevice) {
 			errs = append(errs, fmt.Errorf("usb: failed to reattach kernel driver for interface %d: %w", ifaceNum, err))
 			continue
 		}

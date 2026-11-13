@@ -2,24 +2,13 @@ package iokit
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"runtime"
 	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
-)
-
-// IOReturn codes worth distinguishing to callers. Others surface as a generic
-// error carrying the hex code.
-var (
-	// ErrExclusiveAccess is returned when another process or a kernel driver has
-	// already opened the device or interface exclusively. It is the usual reason
-	// an open fails on macOS.
-	ErrExclusiveAccess = errors.New("iokit: exclusive access (device/interface in use)")
-	// ErrNoDevice is returned when the device is no longer connected.
-	ErrNoDevice = errors.New("iokit: no such device (disconnected)")
+	"samuelks.com/usb/internal/usberr"
 )
 
 // IOReturn codes, from IOReturn.h, usb/USB.h, and
@@ -27,7 +16,10 @@ var (
 const (
 	ReturnSuccess         uint32 = 0x00000000 // kIOReturnSuccess
 	ReturnNoDevice        uint32 = 0xe00002c0 // kIOReturnNoDevice
+	ReturnNotPrivileged   uint32 = 0xe00002c1 // kIOReturnNotPrivileged
 	ReturnExclusiveAccess uint32 = 0xe00002c5 // kIOReturnExclusiveAccess
+	ReturnBusy            uint32 = 0xe00002d5 // kIOReturnBusy
+	ReturnNotPermitted    uint32 = 0xe00002e2 // kIOReturnNotPermitted
 	ReturnTimeout         uint32 = 0xe00002d6 // kIOReturnTimeout
 	ReturnUnderrun        uint32 = 0xe00002e7 // kIOReturnUnderrun
 	ReturnOverrun         uint32 = 0xe00002e8 // kIOReturnOverrun
@@ -40,18 +32,36 @@ const (
 	USBHostPipeStalled     uint32 = 0xe0005000 // kUSBHostReturnPipeStalled
 )
 
-// ioReturnError maps an IOReturn to an error, or nil for success.
-func ioReturnError(kr int32) error {
-	switch uint32(kr) {
-	case ReturnSuccess:
-		return nil
-	case ReturnExclusiveAccess:
-		return ErrExclusiveAccess
-	case ReturnNoDevice:
-		return ErrNoDevice
+// ReturnError is a failed IOReturn. errors.Is matches it against the usb
+// sentinel its code stands for, if any.
+type ReturnError uint32
+
+func (e ReturnError) Error() string { return fmt.Sprintf("IOReturn %#x", uint32(e)) }
+
+// Unwrap returns the usb sentinel for the code, or nil.
+func (e ReturnError) Unwrap() error {
+	switch uint32(e) {
+	case ReturnNoDevice, ReturnNotResponding:
+		return usberr.ErrNoDevice
+	case ReturnExclusiveAccess, ReturnNotPrivileged, ReturnNotPermitted:
+		return usberr.ErrAccess
+	case ReturnBusy:
+		return usberr.ErrBusy
+	case ReturnTimeout, USBTransactionTimeout:
+		return usberr.ErrTimeout
+	case USBPipeStalled, USBHostPipeStalled:
+		return usberr.ErrTransferStall
 	default:
-		return fmt.Errorf("IOReturn %#x", uint32(kr))
+		return nil
 	}
+}
+
+// ioReturnError maps an IOReturn to a ReturnError, or nil for success.
+func ioReturnError(kr int32) error {
+	if uint32(kr) == ReturnSuccess {
+		return nil
+	}
+	return ReturnError(kr)
 }
 
 // IOUSBLib is reached through IOKit's CFPlugIn (COM) mechanism:
@@ -242,7 +252,7 @@ func OpenDevice(locationID uint32) (*Device, error) {
 	}
 	svc := findServiceByLocationID(locationID)
 	if svc == 0 {
-		return nil, fmt.Errorf("iokit: no USB device with locationID %#x", locationID)
+		return nil, fmt.Errorf("iokit: no USB device with locationID %#x: %w", locationID, usberr.ErrNoDevice)
 	}
 	defer ioObjectRelease(svc)
 

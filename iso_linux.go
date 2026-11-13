@@ -76,8 +76,7 @@ func (t *IsoTransfer) complete(u *usbfs.URB) {
 		t.packets[i].ActualLength = int(t.descs[i].ActualLength)
 		t.packets[i].Status = statusFromURB(int32(t.descs[i].Status))
 	}
-	t.status = statusFromURB(u.Status)
-	t.err = statusError(t.status)
+	t.status, t.err = t.handle.urbResult(u.Status)
 	close(t.done)
 }
 

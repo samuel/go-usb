@@ -5,14 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"samuelks.com/usb/internal/usberr"
 )
 
 // TransferStatus is the completion status of an asynchronous transfer.
 type TransferStatus int
 
 const (
+	// TransferPending means the transfer has not completed yet.
+	TransferPending TransferStatus = iota
 	// TransferCompleted means the transfer finished successfully.
-	TransferCompleted TransferStatus = iota
+	TransferCompleted
 	// TransferError means the transfer failed for an unspecified reason.
 	TransferError
 	// TransferTimedOut means the transfer's context deadline expired.
@@ -30,6 +34,8 @@ const (
 // String returns a human-readable name for the status.
 func (s TransferStatus) String() string {
 	switch s {
+	case TransferPending:
+		return "pending"
 	case TransferCompleted:
 		return "completed"
 	case TransferError:
@@ -58,29 +64,56 @@ type IsoPacket struct {
 	Status       TransferStatus
 }
 
-// Errors a transfer may complete with.
+// Errors a transfer or device operation may report, on every platform. Each
+// is matched with errors.Is; on Linux the underlying errno matches too.
 var (
-	ErrTransferStall    = errors.New("usb: endpoint stalled")
+	// ErrNoDevice means the device was disconnected.
+	ErrNoDevice = usberr.ErrNoDevice
+	// ErrTimeout means the operation timed out in the kernel or the device.
+	ErrTimeout = usberr.ErrTimeout
+	// ErrBusy means the resource is in use, such as an interface another
+	// process or a kernel driver has claimed.
+	ErrBusy = usberr.ErrBusy
+	// ErrAccess means access was denied: a permission failure, or on macOS a
+	// device or interface opened exclusively by other software.
+	ErrAccess = usberr.ErrAccess
+	// ErrTransferStall means the endpoint stalled.
+	ErrTransferStall = usberr.ErrTransferStall
+	// ErrTransferOverflow means the device sent more data than the buffer holds.
 	ErrTransferOverflow = errors.New("usb: transfer overflow")
-	ErrTransferError    = errors.New("usb: transfer error")
+	// ErrTransferError means the transfer failed for another reason.
+	ErrTransferError = errors.New("usb: transfer error")
 )
 
-// statusError maps a status to the error a completed transfer reports.
-func statusError(status TransferStatus) error {
+// statusError maps a completed transfer's status to the error it reports. A
+// transfer cancelled by Close reports ErrHandleClosed rather than
+// context.Canceled. cause, the platform's own code for a failure, is wrapped
+// alongside the sentinel.
+func statusError(status TransferStatus, closing bool, cause error) error {
+	var sentinel error
 	switch status {
 	case TransferCompleted:
 		return nil
-	case TransferStall:
-		return ErrTransferStall
-	case TransferOverflow:
-		return ErrTransferOverflow
 	case TransferCancelled:
+		if closing {
+			return ErrHandleClosed
+		}
 		return context.Canceled
+	case TransferStall:
+		sentinel = ErrTransferStall
+	case TransferOverflow:
+		sentinel = ErrTransferOverflow
 	case TransferNoDevice:
-		return ErrDeviceNotFound
+		sentinel = ErrNoDevice
+	case TransferTimedOut:
+		sentinel = ErrTimeout
 	default:
-		return ErrTransferError
+		sentinel = ErrTransferError
 	}
+	if cause == nil {
+		return sentinel
+	}
+	return fmt.Errorf("%w: %w", sentinel, cause)
 }
 
 // maxControlData is the largest data stage a control transfer can carry: its

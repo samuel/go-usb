@@ -97,7 +97,10 @@ int main(void) {
 	printf("var goldenIOReturn = map[string]uint32{\n");
 	RET(kIOReturnSuccess);
 	RET(kIOReturnNoDevice);
+	RET(kIOReturnNotPrivileged);
 	RET(kIOReturnExclusiveAccess);
+	RET(kIOReturnBusy);
+	RET(kIOReturnNotPermitted);
 	RET(kIOReturnTimeout);
 	RET(kIOReturnUnderrun);
 	RET(kIOReturnOverrun);

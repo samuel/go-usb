@@ -206,8 +206,8 @@ func TestTransferDisconnect(t *testing.T) {
 	if tr.Status() != TransferNoDevice {
 		t.Errorf("Status = %v, want no device", tr.Status())
 	}
-	if _, err := tr.Result(); !errors.Is(err, ErrDeviceNotFound) {
-		t.Errorf("err = %v, want ErrDeviceNotFound", err)
+	if _, err := tr.Result(); !errors.Is(err, ErrNoDevice) || !errors.Is(err, unix.ENODEV) {
+		t.Errorf("err = %v, want ErrNoDevice wrapping ENODEV", err)
 	}
 }
 

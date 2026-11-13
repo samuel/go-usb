@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"samuelks.com/usb/internal/usbfs"
 )
 
@@ -67,11 +68,15 @@ func TestSyncTransferCancel(t *testing.T) {
 	}
 }
 
-// Close ends a sync transfer blocked with no deadline, and a Cancel racing the
-// Close never reaches the closed fd.
+// Close ends a sync transfer blocked with no deadline with ErrHandleClosed,
+// even when releasing the interface kills the URB with -ESHUTDOWN, and a
+// Cancel racing the Close never reaches the closed fd.
 func TestCloseEndsBlockedSyncTransfer(t *testing.T) {
-	fake := &fakeDevice{}
+	fake := &fakeDevice{releaseKills: true}
 	h := newTestHandle(fake, false)
+	if err := h.ClaimInterface(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
 	errc := make(chan error, 1)
 	go func() {
 		_, err := h.BulkTransfer(context.Background(), 1, DirectionIn, make([]byte, 64))
@@ -83,8 +88,8 @@ func TestCloseEndsBlockedSyncTransfer(t *testing.T) {
 	}
 	select {
 	case err := <-errc:
-		if err == nil {
-			t.Error("BulkTransfer completed without error after Close")
+		if !errors.Is(err, ErrHandleClosed) {
+			t.Errorf("BulkTransfer ended by Close = %v, want ErrHandleClosed", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not end the blocked sync transfer")
@@ -128,6 +133,19 @@ func TestSyncTransfersConcurrent(t *testing.T) {
 		if errs[i] != nil || results[i] != want {
 			t.Errorf("transfer %d = (%d, %v), want (%d, nil)", i, results[i], errs[i], want)
 		}
+	}
+}
+
+// A stalled sync control transfer reports ErrTransferStall, still matching
+// the kernel's EPIPE.
+func TestSyncStallSentinel(t *testing.T) {
+	fake := &fakeDevice{controlFn: func(byte, byte, uint16, uint16, []byte) (int, error) {
+		return 0, errors.New("stall")
+	}}
+	h := newTestHandle(fake, false)
+	_, err := h.ControlTransfer(context.Background(), 0x80, 0x06, 0x0100, 0, make([]byte, 18))
+	if !errors.Is(err, ErrTransferStall) || !errors.Is(err, unix.EPIPE) {
+		t.Errorf("stalled ControlTransfer = %v, want ErrTransferStall wrapping EPIPE", err)
 	}
 }
 

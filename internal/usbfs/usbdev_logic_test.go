@@ -13,15 +13,15 @@ import (
 )
 
 // These tests exercise the request-building logic of every DeviceDesc method
-// without hardware, by swapping the package's ioctl for a fake that records the
+// without hardware, by swapping the package's sysIoctl for a fake that records the
 // request number and decodes or fills the argument struct.
 
-// fakeIoctl installs fn as the package's ioctl for the duration of the test.
+// fakeIoctl installs fn as the package's raw ioctl for the duration of the test.
 func fakeIoctl(t *testing.T, fn func(fd int, request IoctlRequest, data unsafe.Pointer) (int, error)) {
 	t.Helper()
-	orig := ioctl
-	t.Cleanup(func() { ioctl = orig })
-	ioctl = fn
+	orig := sysIoctl
+	t.Cleanup(func() { sysIoctl = orig })
+	sysIoctl = fn
 }
 
 func TestEffectiveTimeoutMs(t *testing.T) {

@@ -4,6 +4,7 @@ package usb
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -93,6 +94,9 @@ func TestCloseCompletesInflight(t *testing.T) {
 	}
 	for _, tr := range trs {
 		requireCancelled(t, tr)
+		if _, err := tr.Result(); !errors.Is(err, ErrHandleClosed) {
+			t.Errorf("transfer aborted by Close = %v, want ErrHandleClosed", err)
+		}
 		if err := tr.Cancel(); err != nil {
 			t.Errorf("Cancel after Close = %v, want nil", err)
 		}

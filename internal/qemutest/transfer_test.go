@@ -313,7 +313,9 @@ func TestSyncInterruptDeadlineAndClose(t *testing.T) {
 	}
 	select {
 	case err := <-errc:
-		t.Logf("blocked sync read ended by Close: %v", err)
+		if !errors.Is(err, usb.ErrHandleClosed) {
+			t.Errorf("blocked sync read ended by Close = %v, want ErrHandleClosed", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not end a sync read blocked with no deadline")
 	}

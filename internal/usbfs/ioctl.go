@@ -3,19 +3,25 @@
 package usbfs
 
 import (
+	"errors"
 	"syscall"
 	"unsafe"
 
 	_ "go4.org/unsafe/assume-no-moving-gc"
 	"golang.org/x/sys/unix"
+	"samuelks.com/usb/internal/usberr"
 )
 
-// ioctl issues an ioctl on fd. It is a variable so tests can substitute a fake
-// that records the request number and decodes the argument struct; production
-// code never reassigns it.
-//
-// TODO: map errnos (ENODATA, EINVAL, ENODEV, EBUSY) to typed errors.
-var ioctl = func(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, error) {
+// ioctl issues an ioctl on fd and maps a failure's errno with Errno.
+func ioctl(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, error) {
+	r, err := sysIoctl(fd, request, dataPtr)
+	return r, Errno(err)
+}
+
+// sysIoctl issues the raw ioctl syscall. It is a variable so tests can
+// substitute a fake that records the request number and decodes the argument
+// struct; production code never reassigns it.
+var sysIoctl = func(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, error) {
 	var r uintptr
 	var scErr syscall.Errno
 	if dataPtr != nil {
@@ -40,6 +46,42 @@ var ioctl = func(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, err
 		return 0, scErr
 	}
 	return int(r), nil
+}
+
+// errnoError is an errno together with the usb sentinel it maps to. It matches
+// both with errors.Is.
+type errnoError struct {
+	errno    unix.Errno
+	sentinel error
+}
+
+func (e *errnoError) Error() string   { return e.errno.Error() }
+func (e *errnoError) Unwrap() []error { return []error{e.sentinel, e.errno} }
+
+// Errno maps an errno in err to the usb sentinel it stands for, keeping the
+// errno so errors.Is still matches it. Other errors, and errnos with no
+// sentinel, are returned unchanged.
+func Errno(err error) error {
+	errno, ok := errors.AsType[unix.Errno](err)
+	if !ok {
+		return err
+	}
+	var sentinel error
+	switch errno {
+	case unix.ENODEV, unix.ESHUTDOWN:
+		sentinel = usberr.ErrNoDevice
+	case unix.ETIMEDOUT:
+		sentinel = usberr.ErrTimeout
+	case unix.EBUSY:
+		sentinel = usberr.ErrBusy
+	case unix.EACCES, unix.EPERM:
+		sentinel = usberr.ErrAccess
+	case unix.EPIPE:
+		sentinel = usberr.ErrTransferStall
+	default:
+		return err
+	}
+	return &errnoError{errno: errno, sentinel: sentinel}
 }
 
 // Ioctlnum computes a USBDEVFS_* request number the way the C _IO, _IOR, _IOW

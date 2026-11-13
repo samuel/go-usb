@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"samuelks.com/usb/internal/iokit"
@@ -18,12 +19,11 @@ import (
 // DeviceHandle is an open handle to a USB device, through which transfers and
 // configuration operations are performed.
 //
-// It is safe for concurrent use, but because IOUSBLib is not thread-safe a single
-// mutex serializes every operation, so concurrent IN and OUT transfers do not run
-// in parallel. Synchronous transfers check ctx before issuing the underlying
-// IOKit call but cannot interrupt it once it begins, so a hung device blocks
-// until IOKit returns. Hub-port control and the capability and privilege
-// operations are Linux-only and absent here.
+// It is safe for concurrent use. A mutex serializes every IOUSBLib call, since
+// IOUSBLib is not documented as thread-safe, but no call holds it while a
+// transfer is awaited, so IN and OUT transfers run concurrently and every
+// transfer honors ctx cancellation. Hub-port control and the capability and
+// privilege operations are Linux-only and absent here.
 type DeviceHandle struct {
 	dev *Device
 
@@ -31,6 +31,10 @@ type DeviceHandle struct {
 	idev   *iokit.Device
 	ifaces map[int]*iokit.Interface // claimed interfaces, by bInterfaceNumber
 	closed bool
+
+	// closing is set when Close begins, so the transfers it aborts report
+	// ErrHandleClosed. Completions read it without taking mu, which Close holds.
+	closing atomic.Bool
 
 	// amu guards the in-flight async transfer set. It is distinct from mu so a
 	// completion callback never contends with Close.
@@ -95,9 +99,9 @@ func parseLocationID(devPath string) (uint32, error) {
 // Device returns the Device this handle was opened from.
 func (h *DeviceHandle) Device() *Device { return h.dev }
 
-// Close aborts in-flight async transfers, releases every claimed interface, and
-// closes the device. Every transfer has completed when it returns. It is
-// idempotent.
+// Close aborts in-flight transfers, releases every claimed interface, and
+// closes the device. Every transfer has completed when it returns, those it
+// aborted with ErrHandleClosed. It is idempotent.
 func (h *DeviceHandle) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -105,6 +109,7 @@ func (h *DeviceHandle) Close() error {
 		return nil
 	}
 	h.closed = true
+	h.closing.Store(true)
 	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
 	// Control transfers belong to no interface; drain them while the run loop
 	// still delivers their completions.

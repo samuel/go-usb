@@ -7,8 +7,6 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"samuelks.com/usb/internal/iokit"
 )
 
 // TestIsoStreamsOpportunistic exercises the iso and bulk-stream API against any
@@ -54,7 +52,7 @@ func TestIsoStreamsOpportunistic(t *testing.T) {
 				_ = h.FreeStreams([]int{0x81})
 				_ = h.Close()
 				return
-			} else if !errors.Is(err, iokit.ErrExclusiveAccess) {
+			} else if !errors.Is(err, ErrAccess) {
 				t.Logf("AllocStreams on iface %d: %v", ifaceNum, err)
 			}
 			_ = h.ReleaseInterface(ctx, ifaceNum)
