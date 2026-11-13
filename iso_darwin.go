@@ -20,7 +20,8 @@ type IsoTransfer struct {
 	h        *DeviceHandle
 	iface    *iokit.Interface
 	endpoint uint8
-	dataBuf  []byte // kept alive while in flight; IN data lands here
+	dataBuf  []byte             // kept alive while in flight; IN data lands here
+	cid      iokit.CompletionID // h.mu guards it
 
 	done chan struct{}
 
@@ -33,7 +34,14 @@ type IsoTransfer struct {
 
 // failOnClose force-completes the transfer as cancelled when the handle is
 // closed and no real completion can arrive.
-func (t *IsoTransfer) failOnClose() { t.complete(iokit.ReturnAborted, nil) }
+func (t *IsoTransfer) failOnClose() {
+	t.cid.Forget()
+	t.complete(iokit.ReturnAborted, nil)
+}
+
+func (t *IsoTransfer) owner() *iokit.Interface { return t.iface }
+
+func (t *IsoTransfer) abort() error { return t.iface.AbortPipe(t.endpoint) }
 
 // SubmitIso submits an asynchronous isochronous transfer on the given endpoint.
 // All packets share buf, laid out back to back at the requested packetLengths,
@@ -84,7 +92,7 @@ func (h *DeviceHandle) SubmitIso(endpoint int, dir Direction, buf []byte, packet
 	h.amu.Unlock()
 
 	done := func(result uint32, packets []iokit.IsoResult) { t.complete(result, packets) }
-	if err := in.SubmitIsoch(addr, buf, frame+isoFrameLatency, packetLengths, done); err != nil {
+	if t.cid, err = in.SubmitIsoch(addr, buf, frame+isoFrameLatency, packetLengths, done); err != nil {
 		h.amu.Lock()
 		delete(h.inflight, t)
 		h.amu.Unlock()
@@ -159,7 +167,14 @@ func (t *IsoTransfer) Cancel() error {
 	if done {
 		return nil
 	}
-	return t.iface.AbortPipe(t.endpoint)
+	t.h.mu.Lock()
+	defer t.h.mu.Unlock()
+	// Once the handle closes or the interface is released, teardown has
+	// already completed the transfer.
+	if !t.h.claimed(t.iface) {
+		return nil
+	}
+	return t.abort()
 }
 
 // Wait blocks until the transfer completes, or cancels it if ctx is cancelled

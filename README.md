@@ -87,7 +87,10 @@ Still open: typed `errno` errors.
   against real hardware** — no claimable iso/stream device was available — so treat
   them as untested. **Hotplug** (`HotplugEvents`) works via IOKit matching
   notifications (future-only, like Linux). Hub-port control and the usbfs
-  capability/privilege ioctls remain Linux-only.
+  capability/privilege ioctls remain Linux-only. `Close`, `ReleaseInterface`,
+  and `Reset` abort and complete the affected in-flight async transfers before
+  returning, and `SetConfiguration` refuses while any interface is claimed (as
+  on Linux).
 
 ## Install
 

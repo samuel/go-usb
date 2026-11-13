@@ -1,6 +1,7 @@
 package iokit
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"unsafe"
@@ -74,9 +75,13 @@ type pipe struct {
 // carry every transfer but control. It is not safe for concurrent use.
 type Interface struct {
 	iface unsafe.Pointer
+	dev   *Device
 	num   uint8
 	// pipes is keyed by endpoint address, direction bit included.
 	pipes map[uint8]pipe
+	// source is the async event source on dev's run loop, or 0 if none was
+	// added. dev.srcMu guards it.
+	source uintptr
 }
 
 // OpenInterface opens the interface with the given bInterfaceNumber on the device
@@ -116,7 +121,7 @@ func (d *Device) OpenInterface(number int) (*Interface, error) {
 			releaseIface(iface)
 			return nil, fmt.Errorf("iokit: USBInterfaceOpen(%d) failed: %w", number, ioReturnError(kr))
 		}
-		in := &Interface{iface: iface, num: num, pipes: map[uint8]pipe{}}
+		in := &Interface{iface: iface, dev: d, num: num, pipes: map[uint8]pipe{}}
 		if err := in.discoverPipes(); err != nil {
 			_ = in.Close() // cleanup; the discover error is what matters
 			return nil, err
@@ -158,11 +163,13 @@ func (in *Interface) discoverPipes() error {
 // Number returns the interface's bInterfaceNumber.
 func (in *Interface) Number() int { return int(in.num) }
 
-// Close closes and releases the interface.
+// Close removes the interface's event source from the run loop, then closes and
+// releases the interface.
 func (in *Interface) Close() error {
 	if in.iface == nil {
 		return nil
 	}
+	in.dev.removeInterfaceSource(in)
 	callIface(in.iface, vtUSBInterfaceClose)
 	releaseIface(in.iface)
 	in.iface = nil
@@ -245,12 +252,14 @@ func (in *Interface) ResetEndpoint(endpoint uint8) error {
 	return nil
 }
 
-// SetAlternate selects an alternate setting for the interface.
+// SetAlternate selects an alternate setting for the interface and rediscovers
+// its pipes, since each alternate setting has its own endpoints.
 func (in *Interface) SetAlternate(alt int) error {
 	if kr := callIface(in.iface, vtSetAlternateIface, uintptr(uint8(alt))); kr != kernSuccess {
 		return fmt.Errorf("iokit: SetAlternateInterface(%d) failed: %w", alt, ioReturnError(kr))
 	}
-	return nil
+	in.pipes = map[uint8]pipe{}
+	return in.discoverPipes()
 }
 
 // BusFrameNumber returns the current bus frame number, from which an isochronous
@@ -267,13 +276,13 @@ func (in *Interface) BusFrameNumber() (uint64, error) {
 // packet per reqLengths entry, starting at bus frame frameStart, over the
 // contiguous buffer buf. done fires on the run-loop thread with the overall
 // IOReturn and the per-packet results. The caller must keep buf alive until then.
-func (in *Interface) SubmitIsoch(endpoint uint8, buf []byte, frameStart uint64, reqLengths []int, done func(result uint32, packets []IsoResult)) error {
+func (in *Interface) SubmitIsoch(endpoint uint8, buf []byte, frameStart uint64, reqLengths []int, done func(result uint32, packets []IsoResult)) (CompletionID, error) {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
-		return fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
+		return 0, fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
 	}
 	if len(reqLengths) == 0 {
-		return fmt.Errorf("iokit: isoch transfer needs at least one packet")
+		return 0, errors.New("iokit: isoch transfer needs at least one packet")
 	}
 	frames := make([]isocFrame, len(reqLengths))
 	for i, l := range reqLengths {
@@ -287,8 +296,9 @@ func (in *Interface) SubmitIsoch(endpoint uint8, buf []byte, frameStart uint64, 
 	if endpoint&0x80 != 0 {
 		vtIndex = vtReadIsochPipeAsync
 	}
-	// The kernel holds &frames[0] until completion, so the wrapper both reads the
-	// frames and keeps the slice alive.
+	// The kernel holds &frames[0] until completion. The wrapper reads the frames,
+	// and capturing them in a closure stored in the registry keeps the slice on
+	// the heap, where assume-no-moving-gc keeps it in place.
 	wrapper := func(result uint32, _ int) {
 		packets := make([]IsoResult, len(frames))
 		for i := range frames {
@@ -303,9 +313,9 @@ func (in *Interface) SubmitIsoch(endpoint uint8, buf []byte, frameStart uint64, 
 		uintptr(unsafe.Pointer(&frames[0])), asyncCallbackFunc(), uintptr(id))
 	if kr != kernSuccess {
 		unregisterCompletion(id)
-		return fmt.Errorf("iokit: isoch transfer (ep %#x) failed: %w", endpoint, ioReturnError(kr))
+		return 0, fmt.Errorf("iokit: isoch transfer (ep %#x) failed: %w", endpoint, ioReturnError(kr))
 	}
-	return nil
+	return id, nil
 }
 
 // SupportsStreams returns the maximum number of bulk streams the endpoint's pipe
@@ -351,18 +361,18 @@ func (in *Interface) ConfiguredStreams(endpoint uint8) (uint32, error) {
 
 // SubmitStreamRead queues an asynchronous IN transfer on one stream of the
 // endpoint's pipe. The stream must have been configured with CreateStreams.
-func (in *Interface) SubmitStreamRead(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) error {
+func (in *Interface) SubmitStreamRead(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitStream(vtReadStreamsPipeAsyncTO, endpoint, streamID, buf, done)
 }
 
-func (in *Interface) SubmitStreamWrite(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) error {
+func (in *Interface) SubmitStreamWrite(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitStream(vtWriteStreamsPipeAsyncTO, endpoint, streamID, buf, done)
 }
 
-func (in *Interface) submitStream(vtIndex int, endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) error {
+func (in *Interface) submitStream(vtIndex int, endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
-		return fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
+		return 0, fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
 	}
 	var bp uintptr
 	if len(buf) != 0 {
@@ -375,9 +385,9 @@ func (in *Interface) submitStream(vtIndex int, endpoint uint8, streamID uint32, 
 		asyncCallbackFunc(), uintptr(id))
 	if kr != kernSuccess {
 		unregisterCompletion(id)
-		return fmt.Errorf("iokit: stream transfer (ep %#x stream %d) failed: %w", endpoint, streamID, ioReturnError(kr))
+		return 0, fmt.Errorf("iokit: stream transfer (ep %#x stream %d) failed: %w", endpoint, streamID, ioReturnError(kr))
 	}
-	return nil
+	return id, nil
 }
 
 // AbortStreams aborts every in-flight transfer on one stream of the endpoint's
@@ -404,22 +414,22 @@ func (in *Interface) CreateAsyncEventSource() (uintptr, error) {
 }
 
 // SubmitRead queues an asynchronous IN transfer. done runs on the run-loop thread
-// with the IOReturn and the bytes read; the caller must keep buf alive until
-// then.
-func (in *Interface) SubmitRead(endpoint uint8, buf []byte, done func(result uint32, n int)) error {
+// with the IOReturn and the bytes read; the caller must keep buf alive, on the
+// heap, until then.
+func (in *Interface) SubmitRead(endpoint uint8, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitPipe(vtReadPipeAsync, endpoint, buf, done)
 }
 
 // SubmitWrite queues an asynchronous OUT transfer of buf, with the same
 // requirements as SubmitRead.
-func (in *Interface) SubmitWrite(endpoint uint8, buf []byte, done func(result uint32, n int)) error {
+func (in *Interface) SubmitWrite(endpoint uint8, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitPipe(vtWritePipeAsync, endpoint, buf, done)
 }
 
-func (in *Interface) submitPipe(vtIndex int, endpoint uint8, buf []byte, done func(result uint32, n int)) error {
+func (in *Interface) submitPipe(vtIndex int, endpoint uint8, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
-		return fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
+		return 0, fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
 	}
 	var p uintptr
 	if len(buf) != 0 {
@@ -430,9 +440,9 @@ func (in *Interface) submitPipe(vtIndex int, endpoint uint8, buf []byte, done fu
 	kr := callIface(in.iface, vtIndex, uintptr(ref), p, uintptr(uint32(len(buf))), asyncCallbackFunc(), uintptr(id))
 	if kr != kernSuccess {
 		unregisterCompletion(id)
-		return fmt.Errorf("iokit: async pipe transfer (ep %#x) failed: %w", endpoint, ioReturnError(kr))
+		return 0, fmt.Errorf("iokit: async pipe transfer (ep %#x) failed: %w", endpoint, ioReturnError(kr))
 	}
-	return nil
+	return id, nil
 }
 
 // AbortPipe aborts every in-flight transfer on the endpoint's pipe. Each

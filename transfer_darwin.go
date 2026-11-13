@@ -14,9 +14,10 @@ type Transfer struct {
 	h        *DeviceHandle
 	iface    *iokit.Interface
 	endpoint uint8
-	buf      []byte // kept alive while in flight; IN data lands here
-	isStream bool   // submitted by SubmitBulkStream
-	streamID uint32 // the stream, when isStream
+	buf      []byte             // kept alive while in flight; IN data lands here
+	isStream bool               // submitted by SubmitBulkStream
+	streamID uint32             // the stream, when isStream
+	cid      iokit.CompletionID // h.mu guards it
 
 	done chan struct{}
 
@@ -27,9 +28,19 @@ type Transfer struct {
 	err       error
 }
 
-// failOnClose force-completes the transfer as cancelled when the handle is
-// closed and no real completion can arrive.
-func (t *Transfer) failOnClose() { t.complete(iokit.ReturnAborted, 0) }
+func (t *Transfer) owner() *iokit.Interface { return t.iface }
+
+func (t *Transfer) abort() error {
+	if t.isStream {
+		return t.iface.AbortStreams(t.endpoint, t.streamID)
+	}
+	return t.iface.AbortPipe(t.endpoint)
+}
+
+func (t *Transfer) failOnClose() {
+	t.cid.Forget()
+	t.complete(iokit.ReturnAborted, 0)
+}
 
 // SubmitBulk submits an asynchronous bulk transfer on the given endpoint of a
 // claimed interface. For IN transfers the data lands in buf. Do not touch buf
@@ -68,9 +79,9 @@ func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte) (*Tr
 
 	cb := func(result uint32, n int) { t.complete(result, n) }
 	if dir == DirectionIn {
-		err = in.SubmitRead(addr, buf, cb)
+		t.cid, err = in.SubmitRead(addr, buf, cb)
 	} else {
-		err = in.SubmitWrite(addr, buf, cb)
+		t.cid, err = in.SubmitWrite(addr, buf, cb)
 	}
 	if err != nil {
 		h.amu.Lock()
@@ -155,10 +166,14 @@ func (t *Transfer) Cancel() error {
 	if done {
 		return nil
 	}
-	if t.isStream {
-		return t.iface.AbortStreams(t.endpoint, t.streamID)
+	t.h.mu.Lock()
+	defer t.h.mu.Unlock()
+	// Once the handle closes or the interface is released, teardown has
+	// already completed the transfer.
+	if !t.h.claimed(t.iface) {
+		return nil
 	}
-	return t.iface.AbortPipe(t.endpoint)
+	return t.abort()
 }
 
 // Wait blocks until the transfer completes and returns its result. If ctx is

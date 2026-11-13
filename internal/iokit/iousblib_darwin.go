@@ -221,11 +221,10 @@ type Device struct {
 	dev unsafe.Pointer // IOUSBDeviceInterface**
 
 	// Async completion machinery, started lazily on the first async submit.
-	asyncOnce    sync.Once
-	asyncErr     error
-	rl           *runLoop
-	srcMu        sync.Mutex
-	ifaceSources map[*Interface]struct{} // interface sources already on the loop
+	asyncOnce sync.Once
+	asyncErr  error
+	rl        *runLoop
+	srcMu     sync.Mutex // guards each Interface's source
 }
 
 // OpenDevice opens the device with the given locationID for device requests. The
@@ -274,7 +273,7 @@ func (d *Device) EnsureInterfaceAsync(in *Interface) error {
 	}
 	d.srcMu.Lock()
 	defer d.srcMu.Unlock()
-	if _, ok := d.ifaceSources[in]; ok {
+	if in.source != 0 {
 		return nil
 	}
 	source, err := in.CreateAsyncEventSource()
@@ -282,8 +281,22 @@ func (d *Device) EnsureInterfaceAsync(in *Interface) error {
 		return err
 	}
 	d.rl.addSource(source)
-	d.ifaceSources[in] = struct{}{}
+	in.source = source
 	return nil
+}
+
+// removeInterfaceSource takes a closing interface's event source off the run
+// loop. The source belongs to the interface and is not released here.
+func (d *Device) removeInterfaceSource(in *Interface) {
+	d.srcMu.Lock()
+	defer d.srcMu.Unlock()
+	if in.source == 0 {
+		return
+	}
+	if d.rl != nil {
+		d.rl.removeSource(in.source)
+	}
+	in.source = 0
 }
 
 // StopAsync stops the async run loop and joins its thread, so no further
@@ -299,7 +312,6 @@ func (d *Device) StopAsync() {
 // interface sources.
 func (d *Device) startAsync() error {
 	d.asyncOnce.Do(func() {
-		d.ifaceSources = map[*Interface]struct{}{}
 		source, err := d.createAsyncEventSource()
 		if err != nil {
 			d.asyncErr = err
@@ -320,45 +332,57 @@ func (d *Device) Control(requestType, request byte, value, index uint16, data []
 		return 0, err
 	}
 
-	// IOKit reads the request block and data buffer at raw addresses, so they
-	// must not move until the completion fires.
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	req := &ioUSBDevRequestTO{
-		bmRequestType:     requestType,
-		bRequest:          request,
-		wValue:            value,
-		wIndex:            index,
-		wLength:           uint16(len(data)),
-		noDataTimeout:     controlTimeoutMs,
-		completionTimeout: controlTimeoutMs,
+	// IOKit holds the request block and data buffer by raw address until the
+	// completion fires, while this goroutine is parked and its stack may move.
+	// Registering cr.complete stores cr in the global registry, so cr, and
+	// through cr.data the caller's buffer, live on the heap, where
+	// assume-no-moving-gc keeps them in place. No runtime.Pinner is needed.
+	cr := &controlRequest{
+		req: ioUSBDevRequestTO{
+			bmRequestType:     requestType,
+			bRequest:          request,
+			wValue:            value,
+			wIndex:            index,
+			wLength:           uint16(len(data)),
+			noDataTimeout:     controlTimeoutMs,
+			completionTimeout: controlTimeoutMs,
+		},
+		data: data,
+		done: make(chan controlResult, 1),
 	}
-	pinner.Pin(req)
 	if len(data) != 0 {
-		pinner.Pin(&data[0])
-		req.pData = uintptr(unsafe.Pointer(&data[0]))
+		cr.req.pData = uintptr(unsafe.Pointer(&data[0]))
 	}
-
-	type completion struct {
-		status uint32
-		n      int
-	}
-	ch := make(chan completion, 1)
-	id := registerCompletion(func(status uint32, n int) { ch <- completion{status, n} })
+	id := registerCompletion(cr.complete)
 
 	// DeviceRequestAsyncTO(self, req, callback, refCon). The completion fires on
 	// the run-loop thread with the status and bytes transferred.
-	kr := callIface(d.dev, vtDeviceRequestAsyncTO, uintptr(unsafe.Pointer(req)), asyncCallbackFunc(), uintptr(id))
+	kr := callIface(d.dev, vtDeviceRequestAsyncTO, uintptr(unsafe.Pointer(&cr.req)), asyncCallbackFunc(), uintptr(id))
 	if kr != kernSuccess {
 		unregisterCompletion(id)
 		return 0, fmt.Errorf("iokit: DeviceRequestAsyncTO failed: %w", ioReturnError(kr))
 	}
-	res := <-ch
+	res := <-cr.done
+	runtime.KeepAlive(cr)
 	if res.status != uint32(kernSuccess) {
 		return 0, fmt.Errorf("iokit: DeviceRequest failed: %w", ioReturnError(int32(res.status)))
 	}
 	return res.n, nil
 }
+
+// controlRequest is one in-flight asynchronous control transfer.
+type controlRequest struct {
+	req  ioUSBDevRequestTO
+	data []byte // the data stage buffer req.pData points into
+	done chan controlResult
+}
+
+type controlResult struct {
+	status uint32
+	n      int
+}
+
+func (cr *controlRequest) complete(status uint32, n int) { cr.done <- controlResult{status, n} }
 
 // GetConfiguration returns the device's current bConfigurationValue.
 func (d *Device) GetConfiguration() (uint8, error) {

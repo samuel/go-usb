@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"samuelks.com/usb/internal/iokit"
 )
@@ -34,11 +37,22 @@ type DeviceHandle struct {
 	inflight map[asyncTransfer]struct{}
 }
 
-// asyncTransfer is implemented by Transfer and IsoTransfer so Close can fail
-// whichever kind is still in flight.
+// asyncTransfer is implemented by Transfer and IsoTransfer so teardown can
+// abort and, if need be, force-complete whichever kind is still in flight.
 type asyncTransfer interface {
+	// owner returns the claimed interface the transfer was submitted on.
+	owner() *iokit.Interface
+	// abort asks IOKit to abort the transfer. The caller holds h.mu.
+	abort() error
+	Done() <-chan struct{}
+	// failOnClose force-completes the transfer as cancelled and forgets its
+	// IOKit completion. The caller holds h.mu.
 	failOnClose()
 }
+
+// drainTimeout bounds how long teardown waits for aborted transfers to deliver
+// their completions before force-completing them.
+const drainTimeout = time.Second
 
 // Open opens the device for I/O. The device must have a DevPath, which
 // enumeration populates for every device IOKit exposes.
@@ -80,41 +94,76 @@ func parseLocationID(devPath string) (uint32, error) {
 // Device returns the Device this handle was opened from.
 func (h *DeviceHandle) Device() *Device { return h.dev }
 
-// Close fails any in-flight async transfers, releases every claimed interface,
-// and closes the device. It is idempotent.
+// Close aborts in-flight async transfers, releases every claimed interface, and
+// closes the device. Every transfer has completed when it returns. It is
+// idempotent.
 func (h *DeviceHandle) Close() error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.closed {
-		h.mu.Unlock()
 		return nil
 	}
 	h.closed = true
-
-	// Stop the run loop first so no completion callback can fire during
-	// teardown, then fail the remaining transfers so their Wait returns.
-	h.idev.StopAsync()
-	h.amu.Lock()
-	pending := make([]asyncTransfer, 0, len(h.inflight))
-	for t := range h.inflight {
-		pending = append(pending, t)
-	}
-	h.amu.Unlock()
-	for _, t := range pending {
-		t.failOnClose()
-	}
-
-	var errs []error
-	for num, in := range h.ifaces {
-		if err := in.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", num, err))
-		}
-		delete(h.ifaces, num)
-	}
+	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
+	// Closing the device also stops the run loop.
 	if err := h.idev.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
 	}
-	h.mu.Unlock()
 	return errors.Join(errs...)
+}
+
+// releaseInterfaces closes claimed interfaces without leaving a transfer
+// pending or a buffer in use by the hardware. It aborts the interfaces'
+// in-flight transfers and waits, up to drainTimeout, for their completions,
+// which arrive through each interface's own event source and so must be
+// awaited before the interface closes. Closing an interface ends any I/O still
+// on it, so the stragglers are then force-completed. The caller holds h.mu and
+// the run loop must still be running.
+func (h *DeviceHandle) releaseInterfaces(nums []int) []error {
+	owned := map[*iokit.Interface]bool{}
+	for _, n := range nums {
+		owned[h.ifaces[n]] = true
+	}
+	var victims []asyncTransfer
+	h.amu.Lock()
+	for t := range h.inflight {
+		if owned[t.owner()] {
+			victims = append(victims, t)
+		}
+	}
+	h.amu.Unlock()
+
+	for _, t := range victims {
+		_ = t.abort() // best effort; closing the interface aborts its I/O anyway
+	}
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+wait:
+	for _, t := range victims {
+		select {
+		case <-t.Done():
+		case <-timer.C:
+			break wait
+		}
+	}
+
+	var errs []error
+	for _, n := range nums {
+		if err := h.ifaces[n].Close(); err != nil {
+			errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", n, err))
+		}
+		delete(h.ifaces, n)
+	}
+	for _, t := range victims {
+		t.failOnClose() // a no-op for a transfer that already completed
+	}
+	return errs
+}
+
+// claimed reports whether in is still a claimed interface of an open handle.
+// The caller holds h.mu.
+func (h *DeviceHandle) claimed(in *iokit.Interface) bool {
+	return !h.closed && h.ifaces[in.Number()] == in
 }
 
 // ControlTransfer performs a synchronous control transfer on endpoint zero and
@@ -195,12 +244,10 @@ func (h *DeviceHandle) ReleaseInterface(ctx context.Context, ifaceNum int) error
 	if h.closed {
 		return ErrHandleClosed
 	}
-	in, ok := h.ifaces[ifaceNum]
-	if !ok {
+	if _, ok := h.ifaces[ifaceNum]; !ok {
 		return nil
 	}
-	delete(h.ifaces, ifaceNum)
-	return in.Close()
+	return errors.Join(h.releaseInterfaces([]int{ifaceNum})...)
 }
 
 // SetInterfaceAltSetting selects an alternate setting for a claimed interface.
@@ -221,6 +268,8 @@ func (h *DeviceHandle) SetInterfaceAltSetting(ctx context.Context, ifaceNum, alt
 }
 
 // SetConfiguration selects the active configuration by its bConfigurationValue.
+// Like Linux usbfs, it refuses while any interface is claimed, since changing
+// the configuration replaces every interface.
 func (h *DeviceHandle) SetConfiguration(ctx context.Context, config int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -229,6 +278,9 @@ func (h *DeviceHandle) SetConfiguration(ctx context.Context, config int) error {
 	defer h.mu.Unlock()
 	if h.closed {
 		return ErrHandleClosed
+	}
+	if len(h.ifaces) != 0 {
+		return errors.New("usb: release all claimed interfaces before SetConfiguration")
 	}
 	return h.idev.SetConfiguration(uint8(config))
 }
@@ -247,8 +299,10 @@ func (h *DeviceHandle) ActiveConfiguration(ctx context.Context) (int, error) {
 	return int(cfg), err
 }
 
-// Reset performs a device reset. The system re-enumerates the device, so the
-// handle must be closed and the device reopened afterwards.
+// Reset performs a device reset. It first releases every claimed interface,
+// completing their in-flight transfers, since a reset invalidates them. The
+// system re-enumerates the device, so the handle must be closed and the device
+// reopened afterwards.
 func (h *DeviceHandle) Reset(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -258,7 +312,11 @@ func (h *DeviceHandle) Reset(ctx context.Context) error {
 	if h.closed {
 		return ErrHandleClosed
 	}
-	return h.idev.Reset()
+	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
+	if err := h.idev.Reset(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // ClearHalt clears a halt condition on a stalled endpoint of a claimed

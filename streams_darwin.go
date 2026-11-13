@@ -85,9 +85,9 @@ func (h *DeviceHandle) SubmitBulkStream(endpoint int, dir Direction, streamID ui
 
 	done := func(result uint32, n int) { t.complete(result, n) }
 	if dir == DirectionIn {
-		err = in.SubmitStreamRead(addr, streamID, buf, done)
+		t.cid, err = in.SubmitStreamRead(addr, streamID, buf, done)
 	} else {
-		err = in.SubmitStreamWrite(addr, streamID, buf, done)
+		t.cid, err = in.SubmitStreamWrite(addr, streamID, buf, done)
 	}
 	if err != nil {
 		h.amu.Lock()

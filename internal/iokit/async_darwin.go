@@ -12,6 +12,8 @@ var (
 	cfRunLoopGetCurrent       func() uintptr
 	cfRunLoopRunInMode        func(mode uintptr, seconds float64, returnAfterSourceHandled bool) int32
 	cfRunLoopAddSource        func(rl, source, mode uintptr)
+	cfRunLoopRemoveSource     func(rl, source, mode uintptr)
+	cfRetain                  func(cf uintptr) uintptr
 	cfRunLoopStop             func(rl uintptr)
 	cfRunLoopWakeUp           func(rl uintptr)
 	cfStringCreateWithCString func(alloc uintptr, cStr string, encoding uint32) uintptr
@@ -28,6 +30,8 @@ func registerAsync(cf uintptr) error {
 	purego.RegisterLibFunc(&cfRunLoopGetCurrent, cf, "CFRunLoopGetCurrent")
 	purego.RegisterLibFunc(&cfRunLoopRunInMode, cf, "CFRunLoopRunInMode")
 	purego.RegisterLibFunc(&cfRunLoopAddSource, cf, "CFRunLoopAddSource")
+	purego.RegisterLibFunc(&cfRunLoopRemoveSource, cf, "CFRunLoopRemoveSource")
+	purego.RegisterLibFunc(&cfRetain, cf, "CFRetain")
 	purego.RegisterLibFunc(&cfRunLoopStop, cf, "CFRunLoopStop")
 	purego.RegisterLibFunc(&cfRunLoopWakeUp, cf, "CFRunLoopWakeUp")
 	purego.RegisterLibFunc(&cfStringCreateWithCString, cf, "CFStringCreateWithCString")
@@ -53,15 +57,24 @@ var (
 	asyncCallbackPtr  uintptr
 
 	asyncMu      sync.Mutex
-	asyncPending = map[uint64]func(result uint32, n int){}
-	asyncNextID  uint64
+	asyncPending = map[CompletionID]func(result uint32, n int){}
+	asyncNextID  CompletionID
 )
+
+// CompletionID identifies a registered completion: the refCon IOUSBLib passes
+// back to the callback.
+type CompletionID uint64
+
+// Forget removes a completion that will never be delivered, such as one for a
+// transfer force-completed on close, so its entry does not leak. A completion
+// that fires anyway after Forget is dropped.
+func (id CompletionID) Forget() { unregisterCompletion(id) }
 
 // asyncCallback is the C-callable completion, run on the run-loop thread. The
 // IOReturn is carried as a uint32 to avoid signed-constant overflow when
 // classifying it.
 func asyncCallback(refcon, result, arg0 uintptr) uintptr {
-	id := uint64(refcon)
+	id := CompletionID(refcon)
 	asyncMu.Lock()
 	fn := asyncPending[id]
 	delete(asyncPending, id)
@@ -82,7 +95,7 @@ func asyncCallbackFunc() uintptr {
 }
 
 // registerCompletion records a completion func and returns its refCon id.
-func registerCompletion(fn func(result uint32, n int)) uint64 {
+func registerCompletion(fn func(result uint32, n int)) CompletionID {
 	asyncMu.Lock()
 	defer asyncMu.Unlock()
 	asyncNextID++
@@ -93,7 +106,7 @@ func registerCompletion(fn func(result uint32, n int)) uint64 {
 
 // unregisterCompletion removes a pending completion, for when a submit fails
 // before the kernel can call back.
-func unregisterCompletion(id uint64) {
+func unregisterCompletion(id CompletionID) {
 	asyncMu.Lock()
 	delete(asyncPending, id)
 	asyncMu.Unlock()
@@ -106,8 +119,10 @@ type runLoop struct {
 	startOnce sync.Once
 	startErr  error
 
+	// mu also serializes every CF call on ref, so stop cannot release it while
+	// another call is using it.
 	mu      sync.Mutex
-	ref     uintptr // CFRunLoopRef; valid after start
+	ref     uintptr // retained CFRunLoopRef; set after start, 0 once released
 	stopped bool
 	done    chan struct{}
 }
@@ -127,7 +142,9 @@ func (r *runLoop) start(source uintptr) error {
 			// thread for the loop's lifetime; the thread is torn down when the
 			// goroutine returns.
 			runtime.LockOSThread()
-			ref := cfRunLoopGetCurrent()
+			// Retained so the ref stays valid for stop after this thread, which
+			// owns the run loop, has exited and freed it.
+			ref := cfRetain(cfRunLoopGetCurrent())
 			cfRunLoopAddSource(ref, source, kCFRunLoopDefaultMode)
 			r.mu.Lock()
 			r.ref = ref
@@ -153,16 +170,27 @@ func (r *runLoop) start(source uintptr) error {
 // wakes the loop so it takes effect immediately.
 func (r *runLoop) addSource(source uintptr) {
 	r.mu.Lock()
-	ref := r.ref
-	r.mu.Unlock()
-	if ref == 0 || source == 0 {
+	defer r.mu.Unlock()
+	if r.ref == 0 || r.stopped || source == 0 {
 		return
 	}
-	cfRunLoopAddSource(ref, source, kCFRunLoopDefaultMode)
-	cfRunLoopWakeUp(ref)
+	cfRunLoopAddSource(r.ref, source, kCFRunLoopDefaultMode)
+	cfRunLoopWakeUp(r.ref)
 }
 
-// stop signals the run-loop thread to exit and waits for it.
+// removeSource removes an event source added by start or addSource, such as a
+// closing interface's.
+func (r *runLoop) removeSource(source uintptr) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ref == 0 || source == 0 {
+		return
+	}
+	cfRunLoopRemoveSource(r.ref, source, kCFRunLoopDefaultMode)
+}
+
+// stop signals the run-loop thread to exit, waits for it, and releases the
+// run-loop reference.
 func (r *runLoop) stop() {
 	r.mu.Lock()
 	ref := r.ref
@@ -171,8 +199,12 @@ func (r *runLoop) stop() {
 		return
 	}
 	r.stopped = true
-	r.mu.Unlock()
 	cfRunLoopStop(ref)
 	cfRunLoopWakeUp(ref)
+	r.mu.Unlock()
 	<-r.done
+	r.mu.Lock()
+	cfRelease(r.ref)
+	r.ref = 0
+	r.mu.Unlock()
 }
