@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"unsafe"
 
@@ -14,22 +15,22 @@ import (
 
 // SubmitURB queues a URB for asynchronous transfer. The URB and the buffer it
 // references must stay alive and unmodified until the completion callback fires.
+//
+// amu is held across the submit, which never blocks, so the URB enters the
+// in-flight set atomically with the kernel accepting it: the poller can neither
+// dispatch it before it is tracked nor fail it while the submit is undecided.
 func (d *DeviceDesc) SubmitURB(u *URB) error {
 	d.amu.Lock()
+	defer d.amu.Unlock()
 	if d.closing {
-		d.amu.Unlock()
 		return unix.ENODEV
 	}
-	d.inflight[u] = struct{}{}
-	d.amu.Unlock()
-
-	if _, err := ioctl(d.fd, USBDEVFS_SUBMITURB, unsafe.Pointer(u)); err != nil {
-		d.amu.Lock()
-		delete(d.inflight, u)
-		d.amu.Unlock()
+	_, err := ioctl(d.fd, USBDEVFS_SUBMITURB, unsafe.Pointer(u))
+	runtime.KeepAlive(u)
+	if err != nil {
 		return fmt.Errorf("usb: failed to submit URB: %w", err)
 	}
-	runtime.KeepAlive(u)
+	d.inflight[u] = struct{}{}
 	return nil
 }
 
@@ -109,8 +110,9 @@ func (d *DeviceDesc) StartAsync(onComplete func(*URB)) error {
 	return d.asyncStartErr
 }
 
-// stopAsync wakes the poller, waits for it to drain in-flight transfers and exit,
-// then closes the epoll and eventfd. It does nothing if the loop never started.
+// stopAsync wakes the poller, waits for it to cancel and reap what it can and
+// exit, then closes the epoll and eventfd. URBs the kernel has not returned yet
+// stay in flight for Close to fail once the device fd is closed.
 func (d *DeviceDesc) stopAsync() {
 	d.amu.Lock()
 	d.closing = true
@@ -150,6 +152,7 @@ func (d *DeviceDesc) poller() {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
+			d.abandon(err)
 			return
 		}
 		var wake, deviceReady, deviceErr bool
@@ -166,16 +169,22 @@ func (d *DeviceDesc) poller() {
 				}
 			}
 		}
+		var disconnected bool
 		if deviceReady || deviceErr {
-			if err := d.reapAll(); err != nil {
-				deviceErr = true // a failed reap, such as ENODEV, means disconnect
-			}
+			// Only ENODEV means the device is gone; reapAll returns it once the
+			// kernel has handed back every URB it killed on disconnect.
+			disconnected = errors.Is(d.reapAll(), unix.ENODEV)
 		}
-		if deviceErr && deviceWatched {
-			// Stop watching a dead fd, which EPOLLHUP would busy-loop on, and
-			// fail anything the kernel could not return.
+		if disconnected && deviceWatched {
+			// Stop watching a dead fd, which EPOLLHUP would busy-loop on. The
+			// kernel holds no URB any more, so anything still in flight was
+			// never accepted by it and is safe to fail.
 			_ = unix.EpollCtl(d.epfd, unix.EPOLL_CTL_DEL, d.fd, nil)
 			deviceWatched = false
+			d.amu.Lock()
+			d.closing = true
+			d.disconnected = true
+			d.amu.Unlock()
 			d.failInflight(-int32(unix.ENODEV))
 		}
 		if wake {
@@ -185,11 +194,17 @@ func (d *DeviceDesc) poller() {
 	}
 }
 
-// reapAll reaps and dispatches every ready URB until EAGAIN.
+// reapAll reaps and dispatches every ready URB. It returns nil when none is
+// left and ENODEV once the device is gone and fully drained. Any other reap
+// error is logged and returned, and is not a disconnect: the device fd is
+// level-triggered, so the poller is woken again while completions remain.
 func (d *DeviceDesc) reapAll() error {
 	for {
 		u, err := d.reapOne()
 		if err != nil {
+			if !errors.Is(err, unix.ENODEV) {
+				slog.Warn("usb: failed to reap URB", "err", err)
+			}
 			return err
 		}
 		if u == nil {
@@ -230,10 +245,16 @@ func (d *DeviceDesc) failInflight(status int32) {
 	}
 }
 
-// drainOnClose cancels and reaps every in-flight URB, then completes any the
-// kernel could not return, so no caller's Wait blocks forever.
+// drainOnClose cancels every in-flight URB and reaps those the kernel has
+// already returned. The rest stay in flight: Close fails them after closing the
+// fd, when the kernel has released them. After a disconnect the kernel owns no
+// URB, and reaping could hand back memory already recycled, so it does nothing.
 func (d *DeviceDesc) drainOnClose() {
 	d.amu.Lock()
+	if d.disconnected {
+		d.amu.Unlock()
+		return
+	}
 	urbs := make([]*URB, 0, len(d.inflight))
 	for u := range d.inflight {
 		urbs = append(urbs, u)
@@ -244,5 +265,16 @@ func (d *DeviceDesc) drainOnClose() {
 		runtime.KeepAlive(u)
 	}
 	_ = d.reapAll()
-	d.failInflight(-int32(unix.ECONNRESET))
+}
+
+// abandon handles the poller exiting on an unexpected epoll error. With no
+// poller left to reap, it rejects new submits, asks the kernel to cancel what
+// is in flight, and fails those URBs so no caller's Wait blocks forever.
+func (d *DeviceDesc) abandon(err error) {
+	slog.Error("usb: async event loop failed", "err", err)
+	d.amu.Lock()
+	d.closing = true
+	d.amu.Unlock()
+	d.drainOnClose()
+	d.failInflight(-int32(unix.EIO))
 }

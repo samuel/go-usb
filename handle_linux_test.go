@@ -238,7 +238,7 @@ func newTestHandle(desc usbDevice, autoDetach bool) *DeviceHandle {
 		autoDetach: autoDetach,
 		claimed:    map[int]struct{}{},
 		detached:   map[int]struct{}{},
-		transfers:  map[uint64]completer{},
+		transfers:  map[uintptr]completer{},
 	}
 }
 

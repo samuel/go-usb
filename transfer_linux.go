@@ -156,9 +156,8 @@ func (h *DeviceHandle) register(c completer, urb *usbfs.URB) error {
 		}
 		h.asyncStarted = true
 	}
-	id := h.nextID
-	h.nextID++
-	urb.UserContext = uintptr(id)
+	id := h.newID()
+	urb.UserContext = id
 	h.transfers[id] = c
 	if err := h.desc.SubmitURB(urb); err != nil {
 		delete(h.transfers, id)
@@ -167,10 +166,22 @@ func (h *DeviceHandle) register(c completer, urb *usbfs.URB) error {
 	return nil
 }
 
+// newID returns an unused transfer id. Ids travel in URB.UserContext, a
+// uintptr, so they wrap after 2^32 submits on 32-bit hosts; 0 is skipped as the
+// zero value of a fresh URB, and so is any id still in flight. Callers hold amu.
+func (h *DeviceHandle) newID() uintptr {
+	for {
+		h.nextID++
+		if _, busy := h.transfers[h.nextID]; h.nextID != 0 && !busy {
+			return h.nextID
+		}
+	}
+}
+
 // onComplete dispatches a reaped URB to its transfer. It runs on the poller
 // goroutine.
 func (h *DeviceHandle) onComplete(u *usbfs.URB) {
-	id := uint64(u.UserContext)
+	id := u.UserContext
 	h.amu.Lock()
 	c := h.transfers[id]
 	delete(h.transfers, id)

@@ -64,7 +64,11 @@ type DeviceDesc struct {
 	amu        sync.Mutex
 	completion func(*URB)
 	inflight   map[*URB]struct{}
-	closing    bool
+	closing    bool // no new submits
+	// disconnected is set once the poller has reaped every URB the kernel will
+	// return after a disconnect. The kernel then owns no URB, so nothing may be
+	// discarded or reaped again.
+	disconnected bool
 }
 
 func OpenDevice(path string) (*DeviceDesc, error) {
@@ -80,9 +84,16 @@ func OpenDevice(path string) (*DeviceDesc, error) {
 	}, nil
 }
 
+// Close stops the event loop, closes the device, and then completes any URB
+// still in flight with -ECONNRESET. Closing the fd first matters: on release
+// the kernel kills and frees every remaining URB without touching user memory,
+// so only then may the URBs and their buffers, which may be DMA memory from
+// MmapBuffer, be handed back to their owners.
 func (d *DeviceDesc) Close() error {
 	d.stopAsync()
-	return unix.Close(d.fd)
+	err := unix.Close(d.fd)
+	d.failInflight(-int32(unix.ECONNRESET))
+	return err
 }
 
 // usbfsCapability is a USBDEVFS_CAP_* flag returned by Capabilities.

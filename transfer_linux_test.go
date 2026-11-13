@@ -236,3 +236,45 @@ func TestSubmitErrorUnregisters(t *testing.T) {
 		t.Errorf("transfers map has %d entries after failed submit, want 0", n)
 	}
 }
+
+// TestTransferIDWrap checks that transfer ids survive wrapping the uintptr that
+// carries them in URB.UserContext, as happens after 2^32 submits on 32-bit
+// hosts: 0 and ids still in flight are skipped, and every completion reaches
+// its own transfer.
+func TestTransferIDWrap(t *testing.T) {
+	fake := &fakeDevice{}
+	h := newTestHandle(fake, false)
+	submit := func() *Transfer {
+		t.Helper()
+		tr, err := h.SubmitBulk(0x81, DirectionIn, make([]byte, 8))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+
+	long := submit() // stays in flight across the wrap
+	if long.urb.UserContext != 1 {
+		t.Fatalf("first id = %d, want 1", long.urb.UserContext)
+	}
+	h.nextID = ^uintptr(0) - 1
+	a, b := submit(), submit()
+	if a.urb.UserContext != ^uintptr(0) {
+		t.Errorf("id before wrap = %#x, want %#x", a.urb.UserContext, ^uintptr(0))
+	}
+	if b.urb.UserContext != 2 {
+		t.Errorf("id after wrap = %d, want 2 (0 and the in-flight 1 skipped)", b.urb.UserContext)
+	}
+
+	for _, tr := range []*Transfer{b, a, long} {
+		fake.complete(tr.urb, 0, 4)
+		select {
+		case <-tr.Done():
+		default:
+			t.Fatal("completion did not reach its transfer")
+		}
+		if n, err := tr.Result(); n != 4 || err != nil {
+			t.Errorf("Result = (%d, %v), want (4, nil)", n, err)
+		}
+	}
+}

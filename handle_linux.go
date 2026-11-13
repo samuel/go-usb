@@ -73,7 +73,7 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 		autoDetach: cfg.autoDetach,
 		claimed:    map[int]struct{}{},
 		detached:   map[int]struct{}{},
-		transfers:  map[uint64]completer{},
+		transfers:  map[uintptr]completer{},
 	}, nil
 }
 
@@ -94,8 +94,8 @@ type DeviceHandle struct {
 	// amu guards the async transfer state. It is distinct from mu so the
 	// completion callback never contends with Close.
 	amu          sync.Mutex
-	transfers    map[uint64]completer // in-flight transfers, keyed by URB id
-	nextID       uint64
+	transfers    map[uintptr]completer // in-flight transfers, keyed by URB id
+	nextID       uintptr
 	asyncStarted bool
 	asyncClosed  bool
 
