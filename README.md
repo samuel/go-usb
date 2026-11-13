@@ -448,7 +448,8 @@ go run ./cmd/lsusb -vid 0x0557 -pid 0x7000
 ## Testing
 
 Unit tests run without hardware. The public package exercises device-open and
-transfer logic through an injectable seam (`openDevice`) with a fake device; the
+transfer logic through an injectable seam (`openDevice`) with a fake device, on
+Linux a fake usbfs device and on macOS a fake IOKit device and interfaces; the
 low-level `usbfs` layer swaps its `ioctl` seam for a fake to verify every method's
 request-building, and enumeration is tested against on-disk/in-memory sysfs trees:
 

@@ -3,8 +3,6 @@ package usb
 import (
 	"errors"
 	"fmt"
-
-	"samuelks.com/usb/internal/iokit"
 )
 
 // AllocStreams allocates up to numStreams USB 3.0 bulk streams on the given
@@ -23,7 +21,7 @@ func (h *DeviceHandle) AllocStreams(numStreams int, endpoints []int) (int, error
 	// Endpoints already given streams, freed again if a later one fails so a
 	// failed call leaves no endpoint half-configured.
 	type configured struct {
-		in   *iokit.Interface
+		in   ioInterface
 		addr uint8
 	}
 	var done []configured

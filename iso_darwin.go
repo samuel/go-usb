@@ -18,7 +18,7 @@ const isoFrameLatency = 4
 // per-packet results with Packets and per-packet data with PacketBuffer.
 type IsoTransfer struct {
 	h        *DeviceHandle
-	iface    *iokit.Interface
+	iface    ioInterface
 	endpoint uint8
 	dataBuf  []byte             // kept alive while in flight; IN data lands here
 	cid      iokit.CompletionID // h.mu guards it
@@ -39,7 +39,7 @@ func (t *IsoTransfer) failOnClose() {
 	t.complete(iokit.ReturnAborted, nil)
 }
 
-func (t *IsoTransfer) owner() *iokit.Interface { return t.iface }
+func (t *IsoTransfer) owner() ioInterface { return t.iface }
 
 func (t *IsoTransfer) abort() error { return t.iface.AbortPipe(t.endpoint) }
 

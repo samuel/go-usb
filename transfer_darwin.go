@@ -12,7 +12,7 @@ import (
 // Wait, or select on Done and read Result.
 type Transfer struct {
 	h        *DeviceHandle
-	iface    *iokit.Interface // nil for a control transfer
+	iface    ioInterface // nil for a control transfer
 	endpoint uint8
 	buf      []byte             // kept alive while in flight; IN data lands here
 	isStream bool               // submitted by SubmitBulkStream
@@ -31,7 +31,7 @@ type Transfer struct {
 	err       error
 }
 
-func (t *Transfer) owner() *iokit.Interface { return t.iface }
+func (t *Transfer) owner() ioInterface { return t.iface }
 
 func (t *Transfer) abort() error {
 	if t.iface == nil {

@@ -3,8 +3,6 @@ package usb
 import (
 	"context"
 	"fmt"
-
-	"samuelks.com/usb/internal/iokit"
 )
 
 // IOKit kUSBDeviceSpeed* values.
@@ -36,7 +34,7 @@ func speedFromIOKit(s uint8) Speed {
 }
 
 // device runs fn with the open device under h.mu.
-func (h *DeviceHandle) device(ctx context.Context, fn func(*iokit.Device) error) error {
+func (h *DeviceHandle) device(ctx context.Context, fn func(ioDevice) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -51,7 +49,7 @@ func (h *DeviceHandle) device(ctx context.Context, fn func(*iokit.Device) error)
 // Speed returns the negotiated bus speed of the device.
 func (h *DeviceHandle) Speed(ctx context.Context) (Speed, error) {
 	speed := SpeedUnknown
-	err := h.device(ctx, func(d *iokit.Device) error {
+	err := h.device(ctx, func(d ioDevice) error {
 		s, err := d.Speed()
 		speed = speedFromIOKit(s)
 		return err
@@ -63,7 +61,7 @@ func (h *DeviceHandle) Speed(ctx context.Context) (Speed, error) {
 // operating at low speed.
 func (h *DeviceHandle) ConnectInfo(ctx context.Context) (ConnectInfo, error) {
 	var info ConnectInfo
-	err := h.device(ctx, func(d *iokit.Device) error {
+	err := h.device(ctx, func(d ioDevice) error {
 		addr, err := d.Address()
 		if err != nil {
 			return err
@@ -83,7 +81,7 @@ func (h *DeviceHandle) ConnectInfo(ctx context.Context) (ConnectInfo, error) {
 // for a user process, including this one once it has claimed the interface.
 func (h *DeviceHandle) KernelDriver(ctx context.Context, ifaceNum int) (string, error) {
 	var owner string
-	err := h.device(ctx, func(d *iokit.Device) error {
+	err := h.device(ctx, func(d ioDevice) error {
 		var err error
 		owner, err = d.InterfaceOwner(ifaceNum)
 		return err
@@ -95,7 +93,7 @@ func (h *DeviceHandle) KernelDriver(ctx context.Context, ifaceNum int) (string, 
 // CapNoPacketSizeLim, since IOKit accepts a transfer of any length. The other
 // bits describe usbfs features and are never set.
 func (h *DeviceHandle) Capabilities(ctx context.Context) (uint32, error) {
-	return CapNoPacketSizeLim, h.device(ctx, func(*iokit.Device) error { return nil })
+	return CapNoPacketSizeLim, h.device(ctx, func(ioDevice) error { return nil })
 }
 
 // unsupported returns the error for an operation IOKit has no equivalent for.

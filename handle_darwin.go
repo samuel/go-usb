@@ -12,8 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"samuelks.com/usb/internal/iokit"
 )
 
 // DeviceHandle is an open handle to a USB device, through which transfers and
@@ -34,8 +32,8 @@ type DeviceHandle struct {
 	dev *Device
 
 	mu     sync.Mutex
-	idev   *iokit.Device
-	ifaces map[int]*iokit.Interface // claimed interfaces, by bInterfaceNumber
+	idev   ioDevice
+	ifaces map[int]ioInterface // claimed interfaces, by bInterfaceNumber
 	closed bool
 
 	// closing is set when Close begins, so the transfers it aborts report
@@ -52,7 +50,7 @@ type DeviceHandle struct {
 // abort and, if need be, force-complete whichever kind is still in flight.
 type asyncTransfer interface {
 	// owner returns the claimed interface the transfer was submitted on.
-	owner() *iokit.Interface
+	owner() ioInterface
 	// abort asks IOKit to abort the transfer. The caller holds h.mu.
 	abort() error
 	Done() <-chan struct{}
@@ -65,8 +63,8 @@ type asyncTransfer interface {
 var errShared = fmt.Errorf("device is open in another client: %w", ErrAccess)
 
 // drainTimeout bounds how long teardown waits for aborted transfers to deliver
-// their completions before force-completing them.
-const drainTimeout = time.Second
+// their completions before force-completing them. Tests shorten it.
+var drainTimeout = time.Second
 
 // Open opens the device for I/O. The device must have a DevPath, which
 // enumeration populates for every device IOKit exposes.
@@ -80,14 +78,14 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 	if err != nil {
 		return nil, err
 	}
-	idev, err := iokit.OpenDevice(loc)
+	idev, err := openDevice(loc)
 	if err != nil {
 		return nil, fmt.Errorf("usb: failed to open %s: %w", d.DevPath, err)
 	}
 	return &DeviceHandle{
 		dev:      d,
 		idev:     idev,
-		ifaces:   map[int]*iokit.Interface{},
+		ifaces:   map[int]ioInterface{},
 		inflight: map[asyncTransfer]struct{}{},
 	}, nil
 }
@@ -122,7 +120,7 @@ func (h *DeviceHandle) Close() error {
 	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
 	// Control transfers belong to no interface; drain them while the run loop
 	// still delivers their completions.
-	h.drain(h.inflightOwnedBy(func(in *iokit.Interface) bool { return in == nil }), func() {})
+	h.drain(h.inflightOwnedBy(func(in ioInterface) bool { return in == nil }), func() {})
 	// Closing the device also stops the run loop.
 	if err := h.idev.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
@@ -138,12 +136,12 @@ func (h *DeviceHandle) Close() error {
 // on it, so the stragglers are then force-completed. The caller holds h.mu and
 // the run loop must still be running.
 func (h *DeviceHandle) releaseInterfaces(nums []int) []error {
-	owned := map[*iokit.Interface]bool{}
+	owned := map[ioInterface]bool{}
 	for _, n := range nums {
 		owned[h.ifaces[n]] = true
 	}
 	var errs []error
-	h.drain(h.inflightOwnedBy(func(in *iokit.Interface) bool { return owned[in] }), func() {
+	h.drain(h.inflightOwnedBy(func(in ioInterface) bool { return owned[in] }), func() {
 		for _, n := range nums {
 			if err := h.ifaces[n].Close(); err != nil {
 				errs = append(errs, fmt.Errorf("usb: failed to release interface %d: %w", n, err))
@@ -156,7 +154,7 @@ func (h *DeviceHandle) releaseInterfaces(nums []int) []error {
 
 // inflightOwnedBy returns the in-flight transfers whose owning interface, nil
 // for a control transfer, satisfies match.
-func (h *DeviceHandle) inflightOwnedBy(match func(*iokit.Interface) bool) []asyncTransfer {
+func (h *DeviceHandle) inflightOwnedBy(match func(ioInterface) bool) []asyncTransfer {
 	h.amu.Lock()
 	defer h.amu.Unlock()
 	var ts []asyncTransfer
@@ -195,7 +193,7 @@ wait:
 // claimed reports whether in is still a claimed interface of an open handle,
 // or, for a nil in (a control transfer), whether the handle is open. The
 // caller holds h.mu.
-func (h *DeviceHandle) claimed(in *iokit.Interface) bool {
+func (h *DeviceHandle) claimed(in ioInterface) bool {
 	if in == nil {
 		return !h.closed
 	}
@@ -423,7 +421,7 @@ func (h *DeviceHandle) ResetEndpoint(ctx context.Context, endpoint int) error {
 
 // ifaceForEndpoint returns the claimed interface owning an endpoint address. The
 // caller must hold h.mu.
-func (h *DeviceHandle) ifaceForEndpoint(addr uint8) (*iokit.Interface, error) {
+func (h *DeviceHandle) ifaceForEndpoint(addr uint8) (ioInterface, error) {
 	for _, in := range h.ifaces {
 		if in.HasEndpoint(addr) {
 			return in, nil
