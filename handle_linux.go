@@ -380,7 +380,7 @@ func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request
 	if !in {
 		copy(buf[controlSetupSize:], data)
 	}
-	t, err := h.submitBuffer(usbfs.URBTypeControl, 0, 0, buf)
+	t, err := h.submitBuffer(usbfs.URBTypeControl, 0, 0, 0, buf)
 	if err != nil {
 		return 0, err
 	}
@@ -402,7 +402,7 @@ func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direc
 	}
 	// A bulk URB on an interrupt endpoint is submitted by the kernel as an
 	// interrupt URB, so this serves InterruptTransfer too, as USBDEVFS_BULK did.
-	t, err := h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, data)
+	t, err := h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, data, nil)
 	if err != nil {
 		return 0, err
 	}

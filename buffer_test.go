@@ -16,6 +16,9 @@ func TestBufferPoolGetSize(t *testing.T) {
 }
 
 func TestBufferPoolReusesBacking(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops items under the race detector")
+	}
 	bp := NewBufferPool(128)
 	b := bp.Get()
 	first := &b[0]
@@ -46,4 +49,25 @@ func TestNewBufferPoolPanicsOnZero(t *testing.T) {
 		}
 	}()
 	NewBufferPool(0)
+}
+
+// A warm pool's Get/Put cycle allocates nothing. The race detector makes
+// sync.Pool drop items at random, so the count is checked only without it.
+func TestBufferPoolNoAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool drops items under the race detector")
+	}
+	bp := NewBufferPool(512)
+	bp.Put(bp.Get())
+	if n := testing.AllocsPerRun(1000, func() { bp.Put(bp.Get()) }); n != 0 {
+		t.Errorf("Get/Put = %v allocs per cycle, want 0", n)
+	}
+}
+
+func BenchmarkBufferPool(b *testing.B) {
+	bp := NewBufferPool(512)
+	b.ReportAllocs()
+	for b.Loop() {
+		bp.Put(bp.Get())
+	}
 }

@@ -7,7 +7,7 @@ import "errors"
 // error.
 var ErrHotplugUnsupported = errors.New("usb: hotplug unsupported (Linux: requires CAP_NET_ADMIN)")
 
-// HotplugEventType distinguishes device arrival from removal.
+// HotplugEventType distinguishes device arrival, removal, and lost events.
 type HotplugEventType int
 
 const (
@@ -15,6 +15,9 @@ const (
 	DeviceArrived HotplugEventType = iota
 	// DeviceLeft means a device was disconnected.
 	DeviceLeft
+	// HotplugEventsLost means one or more events were dropped. It carries no
+	// device; re-enumerate to learn the current set of devices.
+	HotplugEventsLost
 )
 
 // String returns a human-readable name for the event type.
@@ -24,13 +27,16 @@ func (t HotplugEventType) String() string {
 		return "arrived"
 	case DeviceLeft:
 		return "left"
+	case HotplugEventsLost:
+		return "events lost"
 	default:
 		return "unknown"
 	}
 }
 
-// HotplugEvent identifies a device that arrived or was removed. It does not
-// carry the device's descriptors; re-enumerate to obtain those.
+// HotplugEvent identifies a device that arrived or was removed, or signals lost
+// events (HotplugEventsLost, with no device fields set). It does not carry the
+// device's descriptors; re-enumerate to obtain those.
 type HotplugEvent struct {
 	Type      HotplugEventType
 	VendorID  uint16
@@ -38,8 +44,8 @@ type HotplugEvent struct {
 	Class     uint8 // bDeviceClass
 	BusNum    int
 	DevNum    int
-	// Path is the device node path, e.g. /dev/bus/usb/001/003 on Linux. Empty on
-	// macOS.
+	// Path is the device node path, e.g. /dev/bus/usb/001/003 on Linux, or
+	// iokit://<locationID> on macOS.
 	Path string
 }
 

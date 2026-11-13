@@ -238,7 +238,7 @@ func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direc
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	t, err := h.submitAsync(endpoint, dir, data)
+	t, err := h.submitAsync(endpoint, dir, data, nil)
 	if err != nil {
 		return 0, err
 	}

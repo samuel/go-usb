@@ -18,6 +18,9 @@ type Transfer struct {
 	isStream bool               // submitted by SubmitBulkStream
 	streamID uint32             // the stream, when isStream
 	cid      iokit.CompletionID // h.mu guards it
+	// shortNotOK fails an IN transfer that fills less than buf, emulating the
+	// Linux URB flag.
+	shortNotOK bool
 
 	done chan struct{}
 
@@ -48,18 +51,18 @@ func (t *Transfer) failOnClose() {
 // SubmitBulk submits an asynchronous bulk transfer on the given endpoint of a
 // claimed interface. For IN transfers the data lands in buf. Do not touch buf
 // until the transfer completes.
-func (h *DeviceHandle) SubmitBulk(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
-	return h.submitAsync(endpoint, dir, buf)
+func (h *DeviceHandle) SubmitBulk(endpoint int, dir Direction, buf []byte, opts ...SubmitOption) (*Transfer, error) {
+	return h.submitAsync(endpoint, dir, buf, opts)
 }
 
 // SubmitInterrupt submits an asynchronous interrupt transfer on the given
 // endpoint of a claimed interface. For IN transfers the data lands in buf. Do not
 // touch buf until the transfer completes.
-func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
-	return h.submitAsync(endpoint, dir, buf)
+func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte, opts ...SubmitOption) (*Transfer, error) {
+	return h.submitAsync(endpoint, dir, buf, opts)
 }
 
-func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
+func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte, opts []SubmitOption) (*Transfer, error) {
 	addr, err := endpointAddress(endpoint, dir)
 	if err != nil {
 		return nil, err
@@ -81,7 +84,10 @@ func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte) (*Tr
 		return nil, err
 	}
 
-	t := &Transfer{h: h, iface: in, endpoint: addr, buf: buf, done: make(chan struct{})}
+	t := &Transfer{
+		h: h, iface: in, endpoint: addr, buf: buf, done: make(chan struct{}),
+		shortNotOK: dir == DirectionIn && submitOptions(opts).shortNotOK,
+	}
 	h.amu.Lock()
 	h.inflight[t] = struct{}{}
 	h.amu.Unlock()
@@ -112,6 +118,10 @@ func (t *Transfer) complete(result uint32, n int) {
 	t.completed = true
 	t.n = n
 	t.status, t.err = t.h.ioResult(result)
+	if t.shortNotOK && t.status == TransferCompleted && n < len(t.buf) {
+		t.status = TransferShort
+		t.err = statusError(TransferShort, false, nil)
+	}
 	close(t.done)
 	t.mu.Unlock()
 

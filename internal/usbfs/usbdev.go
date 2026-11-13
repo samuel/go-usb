@@ -323,13 +323,36 @@ func (d *DeviceDesc) DetachKernelDriverAndClaimInterface(ctx context.Context, if
 	}
 	copy(claim.Driver[:], "usbfs")
 	_, err := ioctl(d.fd, USBDEVFS_DISCONNECT_CLAIM, unsafe.Pointer(&claim))
-	if err == nil {
-		return nil
+	runtime.KeepAlive(&claim)
+	if errors.Is(err, unix.ENOTTY) {
+		// Kernels before 3.12 lack the ioctl.
+		return d.detachThenClaim(ctx, ifaceNum)
 	}
+	if err != nil {
+		return fmt.Errorf("usb: failed to detach and claim: %w", err)
+	}
+	return nil
+}
 
-	// TODO: on ENOTTY, fall back to DetachKernelDriver + ClaimInterface for
-	// kernels without the disconnect-and-claim ioctl.
-	return fmt.Errorf("usb: failed to detach and claim: %w", err)
+// detachThenClaim does what USBDEVFS_DISCONNECT_CLAIM does, in two steps: it
+// detaches any bound driver other than usbfs and claims the interface. Unlike
+// the single ioctl, a driver can rebind in between, making the claim fail.
+func (d *DeviceDesc) detachThenClaim(ctx context.Context, ifaceNum int) error {
+	driver, err := d.Driver(ifaceNum)
+	if err != nil {
+		return err
+	}
+	switch driver {
+	case "":
+	case "usbfs": // another usbfs handle owns it, as EXCEPT_DRIVER reports
+		return fmt.Errorf("usb: failed to detach and claim interface %d: %w", ifaceNum, Errno(unix.EBUSY))
+	default:
+		// ENODATA means the driver unbound on its own meanwhile.
+		if err := d.DetachKernelDriver(ctx, ifaceNum); err != nil && !errors.Is(err, unix.ENODATA) {
+			return err
+		}
+	}
+	return d.ClaimInterface(ctx, ifaceNum)
 }
 
 func (d *DeviceDesc) AttachKernelDriver(ctx context.Context, ifaceNum int) error {

@@ -23,7 +23,7 @@ func (h *DeviceHandle) FreeStreams(endpoints []int) error {
 // SubmitBulkStream submits an asynchronous bulk transfer on a specific stream of
 // an endpoint. The stream must have been allocated with AllocStreams.
 func (h *DeviceHandle) SubmitBulkStream(endpoint int, dir Direction, streamID uint32, buf []byte) (*Transfer, error) {
-	return h.submit(usbfs.URBTypeBulk, endpoint, dir, int32(streamID), buf)
+	return h.submit(usbfs.URBTypeBulk, endpoint, dir, int32(streamID), buf, nil)
 }
 
 func endpointBytes(endpoints []int) []byte {

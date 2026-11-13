@@ -14,8 +14,15 @@ const hotplugChannelBuffer = 16
 type Context struct {
 	mu          sync.Mutex
 	reader      hotplugReader
-	subscribers []chan HotplugEvent
+	subscribers []*hotplugSub
 	closed      bool
+}
+
+// hotplugSub is one HotplugEvents channel. lost records that an event was
+// dropped and HotplugEventsLost is still owed. Context.mu guards it.
+type hotplugSub struct {
+	ch   chan HotplugEvent
+	lost bool
 }
 
 // NewContext returns a new Context.
@@ -41,8 +48,8 @@ func (c *Context) Close() error {
 	if reader != nil {
 		err = reader.Stop()
 	}
-	for _, ch := range subs {
-		close(ch)
+	for _, s := range subs {
+		close(s.ch)
 	}
 	return err
 }
@@ -52,9 +59,15 @@ func (c *Context) Close() error {
 // CAP_NET_ADMIN and otherwise returns ErrHotplugUnsupported.
 //
 // Only events occurring after the call are delivered; devices already present
-// are not replayed. Delivery is best-effort: events are dropped if a subscriber
-// does not keep up, so re-enumerate when certainty is needed. Context.Close
-// closes the channel.
+// are not replayed. When events are lost, because the subscriber did not keep up
+// or (on Linux) the kernel's netlink buffer overflowed, the channel receives a
+// HotplugEventsLost event once there is room; re-enumerate then to resync.
+// Context.Close closes the channel.
+//
+// On Linux an arrival is reported when the kernel adds the device, which can
+// be before udev has created its /dev/bus/usb node or set the node's
+// permissions, so an immediate Open may fail with ErrNoDevice or ErrAccess.
+// Retry the Open briefly in that case.
 func (c *Context) HotplugEvents() (<-chan HotplugEvent, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -69,19 +82,36 @@ func (c *Context) HotplugEvents() (<-chan HotplugEvent, error) {
 		c.reader = r
 	}
 	ch := make(chan HotplugEvent, hotplugChannelBuffer)
-	c.subscribers = append(c.subscribers, ch)
+	c.subscribers = append(c.subscribers, &hotplugSub{ch: ch})
 	return ch, nil
 }
 
 // onHotplug runs on the reader goroutine and fans an event out to subscribers
-// without blocking.
+// without blocking. A full subscriber drops the event and is owed a
+// HotplugEventsLost, delivered ahead of its next event once it has room. A
+// HotplugEventsLost from the reader marks every subscriber the same way.
 func (c *Context) onHotplug(ev HotplugEvent) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, ch := range c.subscribers {
+	for _, s := range c.subscribers {
+		if ev.Type == HotplugEventsLost {
+			s.lost = true
+		}
+		if s.lost {
+			select {
+			case s.ch <- HotplugEvent{Type: HotplugEventsLost}:
+				s.lost = false
+			default:
+				continue // still full; ev is lost too
+			}
+			if ev.Type == HotplugEventsLost {
+				continue
+			}
+		}
 		select {
-		case ch <- ev:
-		default: // subscriber is full; drop
+		case s.ch <- ev:
+		default:
+			s.lost = true
 		}
 	}
 }

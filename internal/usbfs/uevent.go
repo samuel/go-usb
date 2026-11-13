@@ -35,12 +35,15 @@ type UeventReader struct {
 	fd, epfd, evfd int
 	readerDone     chan struct{}
 	onMessage      func(map[string]string)
+	onOverflow     func()
 	stopOnce       sync.Once
 }
 
 // NewUeventReader opens and binds the netlink uevent socket and starts reading.
-// Binding requires CAP_NET_ADMIN; without it the error wraps unix.EPERM.
-func NewUeventReader(onMessage func(map[string]string)) (*UeventReader, error) {
+// It calls onMessage with each kernel uevent, and onOverflow when the socket's
+// receive buffer overflowed and uevents were lost. Binding requires
+// CAP_NET_ADMIN; without it the error wraps unix.EPERM.
+func NewUeventReader(onMessage func(map[string]string), onOverflow func()) (*UeventReader, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
 	if err != nil {
 		return nil, fmt.Errorf("usb: netlink socket: %w", err)
@@ -86,6 +89,7 @@ func NewUeventReader(onMessage func(map[string]string)) (*UeventReader, error) {
 		evfd:       evfd,
 		readerDone: make(chan struct{}),
 		onMessage:  onMessage,
+		onOverflow: onOverflow,
 	}
 	go r.reader()
 	return r, nil
@@ -110,6 +114,7 @@ func (r *UeventReader) reader() {
 			case r.fd:
 				cnt, from, err := unix.Recvfrom(r.fd, buf, 0)
 				if err != nil {
+					r.recvError(err)
 					continue
 				}
 				// Accept only kernel multicast messages, rejecting unicast
@@ -123,6 +128,15 @@ func (r *UeventReader) reader() {
 				}
 			}
 		}
+	}
+}
+
+// recvError handles a failed receive. ENOBUFS means the kernel dropped uevents
+// because the receive buffer was full; the socket keeps working. Other errors,
+// such as EINTR or EAGAIN, lose nothing.
+func (r *UeventReader) recvError(err error) {
+	if errors.Is(err, unix.ENOBUFS) && r.onOverflow != nil {
+		r.onOverflow()
 	}
 }
 

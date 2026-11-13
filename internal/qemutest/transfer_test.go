@@ -194,6 +194,25 @@ func TestBulkRoundTrip(t *testing.T) {
 			inquiry(t, h, epOut.EndpointAddress, epIn.EndpointAddress, async)
 		})
 	}
+
+	// With WithShortNotOK the kernel fails the 13-byte CSW read into a larger
+	// buffer with -EREMOTEIO, still reporting the bytes received.
+	t.Run("short-not-ok", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cbw := makeCBW(0x5a5a5a5a, 0, false, []byte{0x00, 0, 0, 0, 0, 0}) // TEST UNIT READY
+		if _, err := h.BulkTransfer(ctx, int(epOut.EndpointAddress), usb.DirectionOut, cbw); err != nil {
+			t.Fatalf("write CBW: %v", err)
+		}
+		tr, err := h.SubmitBulk(int(epIn.EndpointAddress), usb.DirectionIn, make([]byte, 512), usb.WithShortNotOK())
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := tr.Wait(ctx)
+		if n != 13 || !errors.Is(err, usb.ErrShortTransfer) || tr.Status() != usb.TransferShort {
+			t.Errorf("CSW read = (%d, %v) status %v, want (13, ErrShortTransfer) short", n, err, tr.Status())
+		}
+	})
 }
 
 // inquiry runs one SCSI INQUIRY, all three BOT phases, and validates the CSW.

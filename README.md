@@ -214,6 +214,12 @@ default:
 t.Cancel() // request cancellation; completion still arrives via Done()
 ```
 
+By default a short IN transfer succeeds with fewer bytes. Pass
+`usb.WithShortNotOK()` to `SubmitBulk`/`SubmitInterrupt` to have it complete with
+`TransferShort` and `ErrShortTransfer` instead (on Linux the kernel's
+`USBDEVFS_URB_SHORT_NOT_OK`; on macOS it is checked on completion). `Result`
+still reports the bytes received.
+
 ### Isochronous transfers and bulk streams
 
 Isochronous transfers carry one buffer split into per-packet regions; after
@@ -263,7 +269,8 @@ h, err := dev.Open(usb.WithAutoDetachKernelDriver())
 Transfers hand the kernel your buffer's pointer directly — there is no userspace
 copy. Two facilities reduce allocation further in high-throughput loops:
 
-- `usb.BufferPool` recycles fixed-size data buffers via `sync.Pool`:
+- `usb.BufferPool` recycles fixed-size data buffers via `sync.Pool`; a warm
+  `Get`/`Put` cycle allocates nothing:
 
   ```go
   pool := usb.NewBufferPool(64 * 1024)
@@ -369,10 +376,15 @@ for ev := range ch { // closed by usbCtx.Close()
 
 On Linux, binding the kernel uevent socket requires **CAP_NET_ADMIN/root** (the
 only unprivileged source is libudev, which this library avoids) and otherwise
-returns `ErrHotplugUnsupported`; macOS needs no special privileges. Delivery is
-best-effort — events are dropped if a consumer falls behind, so re-enumerate when
-you need a definitive device list. (On macOS, `ev.Path` is `iokit://<locationID>`
-rather than a `/dev` node.)
+returns `ErrHotplugUnsupported`; macOS needs no special privileges. When events
+are lost — the consumer fell behind its 16-event buffer, or on Linux the kernel's
+netlink buffer overflowed (`ENOBUFS`) — the channel receives a
+`usb.HotplugEventsLost` event once there is room; re-enumerate then to resync.
+(On macOS, `ev.Path` is `iokit://<locationID>` rather than a `/dev` node.)
+
+On Linux an arrival comes straight from the kernel, which can be before udev has
+created the `/dev/bus/usb` node or set its permissions, so an immediate `Open` may
+fail with `ErrNoDevice` or `ErrAccess`; retry it briefly.
 
 ## CLI
 

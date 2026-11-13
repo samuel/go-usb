@@ -69,3 +69,31 @@ func TestTransferErrorSentinels(t *testing.T) {
 		t.Errorf("submit to an unplugged device = %v, want ErrNoDevice", err)
 	}
 }
+
+// WithShortNotOK sets the URB flag, and the kernel's -EREMOTEIO for a short
+// read completes the transfer with ErrShortTransfer and the bytes received.
+func TestSubmitShortNotOK(t *testing.T) {
+	fake := &fakeDevice{}
+	h := newTestHandle(fake, false)
+	tr, err := h.SubmitBulk(1, DirectionIn, make([]byte, 64), WithShortNotOK())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.urb.Flags&usbfs.URBShortNotOK == 0 {
+		t.Error("URBShortNotOK not set on the submitted URB")
+	}
+	fake.complete(tr.urb, -int32(unix.EREMOTEIO), 13)
+	<-tr.Done()
+	n, err := tr.Result()
+	if n != 13 || tr.Status() != TransferShort || !errors.Is(err, ErrShortTransfer) {
+		t.Errorf("Result = (%d, %v) status %v, want (13, ErrShortTransfer) short", n, err, tr.Status())
+	}
+
+	plain, err := h.SubmitInterrupt(1, DirectionIn, make([]byte, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.urb.Flags != 0 {
+		t.Errorf("URB flags = %#x without options, want 0", plain.urb.Flags)
+	}
+}

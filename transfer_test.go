@@ -100,6 +100,7 @@ func TestStatusError(t *testing.T) {
 		{TransferOverflow, false, ErrTransferOverflow},
 		{TransferNoDevice, false, ErrNoDevice},
 		{TransferTimedOut, false, ErrTimeout},
+		{TransferShort, false, ErrShortTransfer},
 		{TransferError, false, ErrTransferError},
 	}
 	for _, tc := range cases {

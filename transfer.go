@@ -29,6 +29,9 @@ const (
 	TransferNoDevice
 	// TransferOverflow means the device sent more data than the buffer holds.
 	TransferOverflow
+	// TransferShort means an IN transfer submitted with WithShortNotOK received
+	// fewer bytes than its buffer holds.
+	TransferShort
 )
 
 // String returns a human-readable name for the status.
@@ -50,6 +53,8 @@ func (s TransferStatus) String() string {
 		return "no device"
 	case TransferOverflow:
 		return "overflow"
+	case TransferShort:
+		return "short"
 	default:
 		return "unknown"
 	}
@@ -81,6 +86,9 @@ var (
 	ErrTransferStall = usberr.ErrTransferStall
 	// ErrTransferOverflow means the device sent more data than the buffer holds.
 	ErrTransferOverflow = errors.New("usb: transfer overflow")
+	// ErrShortTransfer means an IN transfer submitted with WithShortNotOK
+	// received fewer bytes than its buffer holds.
+	ErrShortTransfer = errors.New("usb: short transfer")
 	// ErrTransferError means the transfer failed for another reason.
 	ErrTransferError = errors.New("usb: transfer error")
 )
@@ -107,6 +115,8 @@ func statusError(status TransferStatus, closing bool, cause error) error {
 		sentinel = ErrNoDevice
 	case TransferTimedOut:
 		sentinel = ErrTimeout
+	case TransferShort:
+		sentinel = ErrShortTransfer
 	default:
 		sentinel = ErrTransferError
 	}
@@ -114,6 +124,28 @@ func statusError(status TransferStatus, closing bool, cause error) error {
 		return sentinel
 	}
 	return fmt.Errorf("%w: %w", sentinel, cause)
+}
+
+// SubmitOption configures an asynchronous bulk or interrupt transfer.
+type SubmitOption func(*submitConfig)
+
+type submitConfig struct {
+	shortNotOK bool
+}
+
+// WithShortNotOK makes an IN transfer that receives fewer bytes than its buffer
+// holds complete with TransferShort and ErrShortTransfer instead of succeeding;
+// Result still reports the bytes received. It has no effect on OUT transfers.
+func WithShortNotOK() SubmitOption {
+	return func(c *submitConfig) { c.shortNotOK = true }
+}
+
+func submitOptions(opts []SubmitOption) submitConfig {
+	var c submitConfig
+	for _, opt := range opts {
+		opt(&c)
+	}
+	return c
 }
 
 // maxControlData is the largest data stage a control transfer can carry: its

@@ -78,3 +78,23 @@ func TestIOResultClosing(t *testing.T) {
 		t.Errorf("aborted while closing = %v, want ErrHandleClosed", err)
 	}
 }
+
+// WithShortNotOK is emulated on completion: an IN transfer that fills less
+// than its buffer completes as TransferShort; a full one completes normally.
+func TestShortNotOKEmulation(t *testing.T) {
+	h := &DeviceHandle{inflight: map[asyncTransfer]struct{}{}}
+	for _, tc := range []struct {
+		n    int
+		want TransferStatus
+	}{{13, TransferShort}, {64, TransferCompleted}} {
+		tr := &Transfer{h: h, buf: make([]byte, 64), shortNotOK: true, done: make(chan struct{})}
+		tr.complete(iokit.ReturnUnderrun, tc.n)
+		n, err := tr.Result()
+		if tr.Status() != tc.want || n != tc.n {
+			t.Errorf("n=%d: status %v, n %d, want %v", tc.n, tr.Status(), n, tc.want)
+		}
+		if (tc.want == TransferShort) != errors.Is(err, ErrShortTransfer) {
+			t.Errorf("n=%d: err = %v", tc.n, err)
+		}
+	}
+}

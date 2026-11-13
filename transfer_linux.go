@@ -102,20 +102,20 @@ type Transfer struct {
 // SubmitBulk submits an asynchronous bulk transfer on the given endpoint. For IN
 // transfers the data lands in buf. Do not touch buf until the transfer
 // completes.
-func (h *DeviceHandle) SubmitBulk(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
-	return h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, buf)
+func (h *DeviceHandle) SubmitBulk(endpoint int, dir Direction, buf []byte, opts ...SubmitOption) (*Transfer, error) {
+	return h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, buf, opts)
 }
 
 // SubmitInterrupt submits an asynchronous interrupt transfer on the given
 // endpoint. For IN transfers the data lands in buf. Do not touch buf until the
 // transfer completes.
-func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte) (*Transfer, error) {
-	return h.submit(usbfs.URBTypeInterrupt, endpoint, dir, 0, buf)
+func (h *DeviceHandle) SubmitInterrupt(endpoint int, dir Direction, buf []byte, opts ...SubmitOption) (*Transfer, error) {
+	return h.submit(usbfs.URBTypeInterrupt, endpoint, dir, 0, buf, opts)
 }
 
 // submit builds a bulk or interrupt URB and registers it. numberOfPackets
 // carries the stream id for SubmitBulkStream and is 0 otherwise.
-func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberOfPackets int32, buf []byte) (*Transfer, error) {
+func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberOfPackets int32, buf []byte, opts []SubmitOption) (*Transfer, error) {
 	addr, err := endpointAddress(endpoint, dir)
 	if err != nil {
 		return nil, err
@@ -123,12 +123,18 @@ func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberO
 	if err := checkTransferLength(len(buf)); err != nil {
 		return nil, err
 	}
-	return h.submitBuffer(urbType, addr, numberOfPackets, buf)
+	var flags uint32
+	if submitOptions(opts).shortNotOK {
+		// The kernel applies it to IN URBs only, completing a short one with
+		// -EREMOTEIO.
+		flags |= usbfs.URBShortNotOK
+	}
+	return h.submitBuffer(urbType, addr, flags, numberOfPackets, buf)
 }
 
 // submitBuffer builds a URB of urbType for the validated endpoint address over
 // buf and registers it.
-func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, numberOfPackets int32, buf []byte) (*Transfer, error) {
+func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, flags uint32, numberOfPackets int32, buf []byte) (*Transfer, error) {
 	var bufPtr uintptr
 	if len(buf) != 0 {
 		bufPtr = uintptr(unsafe.Pointer(&buf[0]))
@@ -136,6 +142,7 @@ func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, numberOfPackets in
 	urb := h.getURB()
 	urb.Type = urbType
 	urb.Endpoint = addr
+	urb.Flags = flags
 	urb.Buffer = bufPtr
 	urb.BufferLength = int32(len(buf))
 	urb.NumberOfPackets = numberOfPackets
@@ -232,6 +239,8 @@ func statusFromURB(status int32) TransferStatus {
 		return TransferNoDevice
 	case status == -int32(unix.EOVERFLOW):
 		return TransferOverflow
+	case status == -int32(unix.EREMOTEIO): // short read under URBShortNotOK
+		return TransferShort
 	default:
 		return TransferError
 	}

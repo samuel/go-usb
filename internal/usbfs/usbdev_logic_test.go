@@ -4,7 +4,9 @@ package usbfs
 
 import (
 	"context"
+	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -309,5 +311,53 @@ func TestControlTransferRejectsLongData(t *testing.T) {
 	}
 	if _, err := d.ControlTransfer(context.Background(), 0x80, 0x06, 0, 0, make([]byte, 0xFFFF)); err != nil {
 		t.Errorf("a 65535-byte control transfer was rejected: %v", err)
+	}
+}
+
+// On a kernel without USBDEVFS_DISCONNECT_CLAIM (ENOTTY), detach-and-claim
+// falls back to querying the driver, detaching it unless it is usbfs, and
+// claiming.
+func TestDetachAndClaimFallback(t *testing.T) {
+	cases := []struct {
+		name    string
+		driver  string // "" means GETDRIVER reports ENODATA
+		wantOps []IoctlRequest
+		wantErr error
+	}{
+		{"driver bound", "usbhid", []IoctlRequest{USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_GETDRIVER, USBDEVFS_IOCTL, USBDEVFS_CLAIMINTERFACE}, nil},
+		{"no driver", "", []IoctlRequest{USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_GETDRIVER, USBDEVFS_CLAIMINTERFACE}, nil},
+		{"usbfs owns it", "usbfs", []IoctlRequest{USBDEVFS_DISCONNECT_CLAIM, USBDEVFS_GETDRIVER}, unix.EBUSY},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ops []IoctlRequest
+			var claimed int32 = -1
+			fakeIoctl(t, func(_ int, req IoctlRequest, data unsafe.Pointer) (int, error) {
+				ops = append(ops, req)
+				switch req {
+				case USBDEVFS_DISCONNECT_CLAIM:
+					return 0, unix.ENOTTY
+				case USBDEVFS_GETDRIVER:
+					if tc.driver == "" {
+						return 0, unix.ENODATA
+					}
+					copy((*getDriverS)(data).Driver[:], tc.driver)
+				case USBDEVFS_CLAIMINTERFACE:
+					claimed = *(*int32)(data)
+				}
+				return 0, nil
+			})
+			err := (&DeviceDesc{fd: 7}).DetachKernelDriverAndClaimInterface(context.Background(), 3)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("err = %v, want %v", err, tc.wantErr)
+				}
+			} else if err != nil || claimed != 3 {
+				t.Errorf("err = %v, claimed %d, want interface 3 claimed", err, claimed)
+			}
+			if !slices.Equal(ops, tc.wantOps) {
+				t.Errorf("ioctls = %#x, want %#x", ops, tc.wantOps)
+			}
+		})
 	}
 }

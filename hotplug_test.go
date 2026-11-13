@@ -73,6 +73,55 @@ func TestHotplugFullChannelDrops(t *testing.T) {
 	if len(ch) != hotplugChannelBuffer {
 		t.Errorf("channel holds %d, want %d (extras dropped)", len(ch), hotplugChannelBuffer)
 	}
+
+	// Once drained, the next event is preceded by a single HotplugEventsLost.
+	for range hotplugChannelBuffer {
+		<-ch
+	}
+	fake.onEvent(arriveEvent())
+	fake.onEvent(arriveEvent())
+	want := []HotplugEventType{HotplugEventsLost, DeviceArrived, DeviceArrived}
+	for i, w := range want {
+		if ev := <-ch; ev.Type != w {
+			t.Errorf("event %d = %v, want %v", i, ev.Type, w)
+		}
+	}
+	if len(ch) != 0 {
+		t.Errorf("%d extra events queued", len(ch))
+	}
+}
+
+// A HotplugEventsLost from the reader reaches every subscriber once, even
+// when one is full at the time.
+func TestHotplugReaderEventsLost(t *testing.T) {
+	fake := withFakeReader(t)
+	c := NewContext()
+	defer c.Close() //nolint:errcheck // test cleanup
+	idle, err := c.HotplugEvents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range hotplugChannelBuffer {
+		fake.onEvent(arriveEvent())
+	}
+	fresh, err := c.HotplugEvents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.onEvent(HotplugEvent{Type: HotplugEventsLost})
+	if ev := <-fresh; ev.Type != HotplugEventsLost || len(fresh) != 0 {
+		t.Errorf("fresh subscriber got %v with %d more queued, want one HotplugEventsLost", ev.Type, len(fresh))
+	}
+	for range hotplugChannelBuffer {
+		<-idle
+	}
+	fake.onEvent(arriveEvent())
+	if ev := <-idle; ev.Type != HotplugEventsLost {
+		t.Errorf("full subscriber's next event = %v, want HotplugEventsLost", ev.Type)
+	}
+	if ev := <-idle; ev.Type != DeviceArrived {
+		t.Errorf("then = %v, want arrived", ev.Type)
+	}
 }
 
 func TestHotplugClose(t *testing.T) {
