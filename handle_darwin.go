@@ -22,8 +22,14 @@ import (
 // It is safe for concurrent use. A mutex serializes every IOUSBLib call, since
 // IOUSBLib is not documented as thread-safe, but no call holds it while a
 // transfer is awaited, so IN and OUT transfers run concurrently and every
-// transfer honors ctx cancellation. Hub-port control and the capability and
-// privilege operations are Linux-only and absent here.
+// transfer honors ctx cancellation.
+//
+// When another client already has the device open (a hub driver, for one),
+// the handle is shared: control transfers, interface claims, and queries work,
+// but SetConfiguration and Reset fail with ErrAccess.
+//
+// The kernel-driver, hub-port, privilege, and DMA-buffer operations have no
+// IOKit equivalent and return an error wrapping ErrUnsupported.
 type DeviceHandle struct {
 	dev *Device
 
@@ -54,6 +60,9 @@ type asyncTransfer interface {
 	// IOKit completion. The caller holds h.mu.
 	failOnClose()
 }
+
+// errShared is returned by the operations a shared handle cannot perform.
+var errShared = fmt.Errorf("device is open in another client: %w", ErrAccess)
 
 // drainTimeout bounds how long teardown waits for aborted transfers to deliver
 // their completions before force-completing them.
@@ -333,6 +342,9 @@ func (h *DeviceHandle) SetConfiguration(ctx context.Context, config int) error {
 	if len(h.ifaces) != 0 {
 		return errors.New("usb: release all claimed interfaces before SetConfiguration")
 	}
+	if !h.idev.Opened() {
+		return fmt.Errorf("usb: SetConfiguration: %w", errShared)
+	}
 	return h.idev.SetConfiguration(uint8(config))
 }
 
@@ -362,6 +374,9 @@ func (h *DeviceHandle) Reset(ctx context.Context) error {
 	defer h.mu.Unlock()
 	if h.closed {
 		return ErrHandleClosed
+	}
+	if !h.idev.Opened() {
+		return fmt.Errorf("usb: Reset: %w", errShared)
 	}
 	errs := h.releaseInterfaces(slices.Collect(maps.Keys(h.ifaces)))
 	if err := h.idev.Reset(); err != nil {

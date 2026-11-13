@@ -42,6 +42,8 @@ func TestABIGolden(t *testing.T) {
 		"CreateDeviceAsyncEventSource": vtCreateDeviceAsyncEventSource,
 		"USBDeviceOpen":                vtUSBDeviceOpen,
 		"USBDeviceClose":               vtUSBDeviceClose,
+		"GetDeviceAddress":             vtGetDeviceAddress,
+		"GetDeviceSpeed":               vtGetDeviceSpeed,
 		"GetConfiguration":             vtGetConfiguration,
 		"SetConfiguration":             vtSetConfiguration,
 		"ResetDevice":                  vtResetDevice,

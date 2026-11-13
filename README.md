@@ -51,7 +51,7 @@ platforms.
 | Zero-copy DMA buffers (`libusb_dev_mem_alloc`) | `AllocDMABuffer`, `FreeDMABuffer` |
 | Bus / port / parent topology | `Device.BusNum`/`DevNum`/`Port`/`Children`, `cmd/lsusb -t` |
 | Vendor/product/class names | `usbids` package: `LoadIDs` (`usb.ids`) + `LoadHWDB` (udev hwdb fallback), `(*IDs).ClassName`; `(*Device).Name(sources...)` |
-| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Only hub-port/capability ioctls pending |
+| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver, hub-port, privilege, and DMA-buffer methods return `ErrUnsupported` |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
 | Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
@@ -77,7 +77,10 @@ platforms.
   special permissions. Device I/O uses IOUSBLib's CFPlugIn interfaces; opening a
   device for control transfers usually works, but **claiming an interface** (for
   bulk/interrupt) requires that interface not be owned exclusively by a macOS
-  kernel driver, otherwise it fails with `usb.ErrAccess`. Transfers,
+  kernel driver, otherwise it fails with `usb.ErrAccess` (`KernelDriver` reports
+  the owner). A device another client already holds open, such as a hub, opens
+  shared, as with libusb: control transfers and queries work, but
+  `SetConfiguration` and `Reset` fail with `usb.ErrAccess`. Transfers,
   synchronous and asynchronous, complete on a dedicated CFRunLoop thread and
   honor `ctx` cancellation and deadlines; IOUSBLib calls are serialized, but no
   transfer holds the handle while it waits, so IN and OUT run concurrently. **Isochronous
@@ -85,8 +88,11 @@ platforms.
   implemented (via `IOUSBInterfaceInterface650`, macOS 10.9+) but have not been run
   against real hardware** — no claimable iso/stream device was available — so treat
   them as untested. **Hotplug** (`HotplugEvents`) works via IOKit matching
-  notifications (future-only, like Linux). Hub-port control and the usbfs
-  capability/privilege ioctls remain Linux-only. `Close`, `ReleaseInterface`,
+  notifications (future-only, like Linux). The handle has every Linux method, so
+  code compiles on both: `Speed`, `ConnectInfo`, `KernelDriver`, and
+  `Capabilities` (only `CapNoPacketSizeLim`) work, and the kernel-driver
+  detach/attach, hub-port, `DropPrivileges`, and DMA-buffer methods return an
+  error wrapping `usb.ErrUnsupported`. `Close`, `ReleaseInterface`,
   and `Reset` abort and complete the affected in-flight async transfers before
   returning, and `SetConfiguration` refuses while any interface is claimed (as
   on Linux).
@@ -323,6 +329,11 @@ ci, _ := h.ConnectInfo(ctx)         // ci.DevNum, ci.LowSpeed
 // Sandbox a descriptor: irreversibly restrict the handle to interface 0 only.
 h.DropPrivileges(ctx, 1<<0)
 ```
+
+`Capabilities` returns a mask of the `Cap*` constants (the usbfs
+`USBDEVFS_CAP_*` bits). Of the methods above, only `SetConfiguration`,
+`ActiveConfiguration`, `Reset`, and `ConnectInfo` work on macOS; the rest return
+`ErrUnsupported` there.
 
 `Reset` re-enumerates the device: if its descriptors are unchanged the handle
 stays usable, otherwise the reset fails (the device looks disconnected) and you

@@ -40,6 +40,10 @@ var (
 // "ioreg -p IOUSB" walks.
 const kIOUSBPlane = "IOUSB"
 
+// kIOServicePlane is the IORegistry plane of provider-client attachments. A
+// device's interfaces appear only here, not in the IOUSB plane.
+const kIOServicePlane = "IOService"
+
 var (
 	loadOnce sync.Once
 	loadErr  error
@@ -149,7 +153,7 @@ func walkDevices(parent uint32) []*Node {
 // children.
 func collectInterfaces(dev uint32) []map[string]any {
 	var iter uint32
-	if ioRegistryEntryGetChildIterator(dev, kIOUSBPlane, &iter) != kernSuccess {
+	if ioRegistryEntryGetChildIterator(dev, kIOServicePlane, &iter) != kernSuccess {
 		return nil
 	}
 	defer ioObjectRelease(iter)

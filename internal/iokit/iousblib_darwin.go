@@ -81,6 +81,8 @@ const (
 	vtCreateDeviceAsyncEventSource = 4
 	vtUSBDeviceOpen                = 8
 	vtUSBDeviceClose               = 9
+	vtGetDeviceAddress             = 16
+	vtGetDeviceSpeed               = 18
 	vtGetConfiguration             = 22
 	vtSetConfiguration             = 23
 	vtResetDevice                  = 25
@@ -233,9 +235,14 @@ type ioUSBDevRequestTO struct {
 	completionTimeout uint32
 }
 
-// Device is an opened IOUSBDeviceInterface. It is not safe for concurrent use.
+// Device is an IOUSBDeviceInterface. It is not safe for concurrent use.
 type Device struct {
 	dev unsafe.Pointer // IOUSBDeviceInterface**
+	loc uint32         // locationID
+	// opened reports whether USBDeviceOpen succeeded. Without it the device
+	// still serves control transfers and queries, but not configuration
+	// changes or a reset.
+	opened bool
 
 	// Async completion machinery, started lazily on the first async submit.
 	asyncOnce sync.Once
@@ -246,6 +253,11 @@ type Device struct {
 
 // OpenDevice opens the device with the given locationID for device requests. The
 // returned Device must be closed.
+//
+// When another client already has the device open, USBDeviceOpen reports
+// exclusive access. As libusb does, OpenDevice then keeps the unopened
+// interface, which still serves control transfers on endpoint zero and queries;
+// Opened reports false.
 func OpenDevice(locationID uint32) (*Device, error) {
 	if err := load(); err != nil {
 		return nil, err
@@ -260,12 +272,19 @@ func OpenDevice(locationID uint32) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	d := &Device{dev: iface, loc: locationID, opened: true}
 	if kr := callIface(iface, vtUSBDeviceOpen); kr != kernSuccess {
-		releaseIface(iface)
-		return nil, fmt.Errorf("iokit: USBDeviceOpen failed: %w", ioReturnError(kr))
+		if uint32(kr) != ReturnExclusiveAccess {
+			releaseIface(iface)
+			return nil, fmt.Errorf("iokit: USBDeviceOpen failed: %w", ioReturnError(kr))
+		}
+		d.opened = false
 	}
-	return &Device{dev: iface}, nil
+	return d, nil
 }
+
+// Opened reports whether the device was opened exclusively. See OpenDevice.
+func (d *Device) Opened() bool { return d.opened }
 
 // Close stops the async run loop and closes and releases the device interface.
 func (d *Device) Close() error {
@@ -275,7 +294,9 @@ func (d *Device) Close() error {
 	if d.rl != nil {
 		d.rl.stop()
 	}
-	callIface(d.dev, vtUSBDeviceClose)
+	if d.opened {
+		callIface(d.dev, vtUSBDeviceClose)
+	}
 	releaseIface(d.dev)
 	d.dev = nil
 	return nil
@@ -433,6 +454,43 @@ func (d *Device) GetConfiguration() (uint8, error) {
 		return 0, fmt.Errorf("iokit: GetConfiguration failed: %w", ioReturnError(kr))
 	}
 	return cfg, nil
+}
+
+// Speed returns the device's kUSBDeviceSpeed* value.
+func (d *Device) Speed() (uint8, error) {
+	var speed uint8
+	if kr := callIface(d.dev, vtGetDeviceSpeed, uintptr(unsafe.Pointer(&speed))); kr != kernSuccess {
+		return 0, fmt.Errorf("iokit: GetDeviceSpeed failed: %w", ioReturnError(kr))
+	}
+	return speed, nil
+}
+
+// Address returns the device's address on its bus.
+func (d *Device) Address() (uint16, error) {
+	var addr uint16
+	if kr := callIface(d.dev, vtGetDeviceAddress, uintptr(unsafe.Pointer(&addr))); kr != kernSuccess {
+		return 0, fmt.Errorf("iokit: GetDeviceAddress failed: %w", ioReturnError(kr))
+	}
+	return addr, nil
+}
+
+// InterfaceOwner returns the client holding the device's interface ifaceNum
+// open, from the IOUSBHostInterface's UsbExclusiveOwner property: a driver's
+// name, or "pid N, name" for a user process. It returns "" when no client
+// does.
+func (d *Device) InterfaceOwner(ifaceNum int) (string, error) {
+	svc := findServiceByLocationID(d.loc)
+	if svc == 0 {
+		return "", fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
+	}
+	defer ioObjectRelease(svc)
+	for _, p := range collectInterfaces(svc) {
+		if n, ok := p["bInterfaceNumber"].(int64); ok && n == int64(ifaceNum) {
+			owner, _ := p["UsbExclusiveOwner"].(string)
+			return owner, nil
+		}
+	}
+	return "", fmt.Errorf("iokit: device has no interface %d", ifaceNum)
 }
 
 // SetConfiguration selects the active configuration by bConfigurationValue.

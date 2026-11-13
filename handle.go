@@ -49,6 +49,32 @@ type HubPortInfo struct {
 	Ports []byte
 }
 
+// Capability bits reported by DeviceHandle.Capabilities. They are the Linux
+// usbfs USBDEVFS_CAP_* values.
+const (
+	// CapZeroPacket: a transfer can end with a zero-length packet.
+	CapZeroPacket uint32 = 0x01
+	// CapBulkContinuation: a failed bulk transfer cancels the rest of a split
+	// request.
+	CapBulkContinuation uint32 = 0x02
+	// CapNoPacketSizeLim: a transfer may be any length, not a multiple of the
+	// endpoint's packet size.
+	CapNoPacketSizeLim uint32 = 0x04
+	// CapBulkScatterGather: the host controller does bulk scatter-gather.
+	CapBulkScatterGather uint32 = 0x08
+	// CapReapAfterDisconnect: completed transfers are reported after an
+	// unplug.
+	CapReapAfterDisconnect uint32 = 0x10
+	// CapMmap: AllocDMABuffer is supported.
+	CapMmap uint32 = 0x20
+	// CapDropPrivileges: DropPrivileges is supported.
+	CapDropPrivileges uint32 = 0x40
+	// CapConnInfoEx: extended connection info is available.
+	CapConnInfoEx uint32 = 0x80
+	// CapSuspend: the device can be suspended from user space.
+	CapSuspend uint32 = 0x100
+)
+
 // openConfig holds the options applied when opening a device.
 type openConfig struct {
 	autoDetach bool

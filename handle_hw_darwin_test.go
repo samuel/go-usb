@@ -4,6 +4,10 @@ package usb
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -67,4 +71,123 @@ func TestHandleControlAndStrings(t *testing.T) {
 		return
 	}
 	t.Skip("no openable device (all owned by drivers / exclusive access)")
+}
+
+// speedNames maps Device.Speed, the enumerated Mbit/s string, to the handle's
+// Speed.
+var speedNames = map[string]Speed{
+	"1.5": SpeedLow, "12": SpeedFull, "480": SpeedHigh, "5000": SpeedSuper, "10000": SpeedSuperPlus, "20000": SpeedSuperPlus,
+}
+
+// TestHandleQueries opens every device and checks that Speed agrees with
+// enumeration, that ConnectInfo and Capabilities work, and that KernelDriver
+// reports each interface's owner. Devices another client holds open, such as
+// hubs, open shared, so every device is covered.
+func TestHandleQueries(t *testing.T) {
+	ctx := context.Background()
+	roots, err := NewContext().EnumerateDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opened, shared int
+	for _, d := range allDevices(roots) {
+		if d.DevPath == "" {
+			continue // a synthesized root hub
+		}
+		h, err := d.Open()
+		if err != nil {
+			t.Errorf("%04x:%04x: open: %v", d.VendorID, d.ProductID, err)
+			continue
+		}
+		opened++
+		if !h.idev.Opened() {
+			shared++
+		}
+		speed, err := h.Speed(ctx)
+		if err != nil {
+			t.Errorf("%04x:%04x: Speed: %v", d.VendorID, d.ProductID, err)
+		} else if want, ok := speedNames[d.Speed]; ok && speed != want {
+			t.Errorf("%04x:%04x: Speed = %d, enumeration says %s Mbit/s", d.VendorID, d.ProductID, speed, d.Speed)
+		}
+		info, err := h.ConnectInfo(ctx)
+		if err != nil || int(info.DevNum) != d.DevNum {
+			t.Errorf("%04x:%04x: ConnectInfo = %+v, %v; enumeration says address %d", d.VendorID, d.ProductID, info, err, d.DevNum)
+		}
+		if info.LowSpeed != (speed == SpeedLow) {
+			t.Errorf("%04x:%04x: LowSpeed = %v with speed %d", d.VendorID, d.ProductID, info.LowSpeed, speed)
+		}
+		if caps, err := h.Capabilities(ctx); err != nil || caps != CapNoPacketSizeLim {
+			t.Errorf("%04x:%04x: Capabilities = %#x, %v", d.VendorID, d.ProductID, caps, err)
+		}
+		for _, in := range d.Interfaces {
+			drv, err := h.KernelDriver(ctx, in.Number)
+			if err != nil {
+				t.Errorf("%04x:%04x: KernelDriver(%d): %v", d.VendorID, d.ProductID, in.Number, err)
+			}
+			t.Logf("%04x:%04x shared=%v speed=%d addr=%d iface %d owner %q",
+				d.VendorID, d.ProductID, !h.idev.Opened(), speed, info.DevNum, in.Number, drv)
+			if drv != "" || h.ClaimInterface(ctx, in.Number) != nil {
+				continue
+			}
+			// A claim makes this process the owner.
+			drv, err = h.KernelDriver(ctx, in.Number)
+			if want := fmt.Sprintf("pid %d,", os.Getpid()); err != nil || !strings.HasPrefix(drv, want) {
+				t.Errorf("%04x:%04x: KernelDriver(%d) after claim = %q, %v; want prefix %q", d.VendorID, d.ProductID, in.Number, drv, err, want)
+			}
+		}
+		if _, err := h.KernelDriver(ctx, 200); err == nil {
+			t.Errorf("%04x:%04x: KernelDriver(200) succeeded", d.VendorID, d.ProductID)
+		}
+		if err := h.DetachKernelDriver(ctx, 0); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("DetachKernelDriver = %v, want ErrUnsupported", err)
+		}
+		if err := h.Close(); err != nil {
+			t.Errorf("%04x:%04x: Close: %v", d.VendorID, d.ProductID, err)
+		}
+	}
+	if opened == 0 {
+		t.Skip("no devices")
+	}
+	t.Logf("opened %d devices, %d shared", opened, shared)
+}
+
+// TestSharedHandleControl opens a device another client holds open (a hub) and
+// reads its device descriptor, which a shared handle still serves, while
+// SetConfiguration and Reset fail with ErrAccess.
+func TestSharedHandleControl(t *testing.T) {
+	ctx := context.Background()
+	roots, err := NewContext().EnumerateDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range allDevices(roots) {
+		if d.DevPath == "" {
+			continue
+		}
+		h, err := d.Open()
+		if err != nil {
+			continue
+		}
+		if h.idev.Opened() {
+			h.Close() //nolint:errcheck // not the device this test wants
+			continue
+		}
+		defer h.Close() //nolint:errcheck // test cleanup; a close error is not actionable
+		buf := make([]byte, 18)
+		if n, err := h.ControlTransfer(ctx, 0x80, 0x06, 0x0100, 0, buf); err != nil || n != 18 || buf[1] != 0x01 {
+			t.Fatalf("device descriptor on a shared handle: n=%d err=%v", n, err)
+		}
+		if cfg, err := h.ActiveConfiguration(ctx); err != nil || cfg == 0 {
+			t.Errorf("ActiveConfiguration = %d, %v", cfg, err)
+		}
+		if err := h.SetConfiguration(ctx, 1); !errors.Is(err, ErrAccess) {
+			t.Errorf("SetConfiguration = %v, want ErrAccess", err)
+		}
+		if err := h.Reset(ctx); !errors.Is(err, ErrAccess) {
+			t.Errorf("Reset = %v, want ErrAccess", err)
+		}
+		t.Logf("shared handle on %04x:%04x works", d.VendorID, d.ProductID)
+		return
+	}
+	t.Skip("no device is held open by another client")
 }

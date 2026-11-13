@@ -13,6 +13,8 @@ var goldenDeviceVtable = map[string]int{
 	"CreateDeviceAsyncEventSource": 4,
 	"USBDeviceOpen":                8,
 	"USBDeviceClose":               9,
+	"GetDeviceAddress":             16,
+	"GetDeviceSpeed":               18,
 	"GetConfiguration":             22,
 	"SetConfiguration":             23,
 	"ResetDevice":                  25,

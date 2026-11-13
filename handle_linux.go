@@ -336,7 +336,8 @@ func (h *DeviceHandle) KernelDriver(ctx context.Context, ifaceNum int) (string, 
 	return h.desc.Driver(ifaceNum)
 }
 
-// Capabilities returns the usbfs capability bitmask for the device.
+// Capabilities returns the usbfs capability bitmask for the device, a
+// combination of the Cap* bits.
 func (h *DeviceHandle) Capabilities(ctx context.Context) (uint32, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
