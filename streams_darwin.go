@@ -78,7 +78,7 @@ func (h *DeviceHandle) SubmitBulkStream(endpoint int, dir Direction, streamID ui
 		return nil, err
 	}
 
-	t := &Transfer{h: h, iface: in, endpoint: addr, buf: buf, isStream: true, done: make(chan struct{})}
+	t := &Transfer{h: h, iface: in, endpoint: addr, buf: buf, isStream: true, streamID: streamID, done: make(chan struct{})}
 	h.amu.Lock()
 	h.inflight[t] = struct{}{}
 	h.amu.Unlock()

@@ -33,7 +33,7 @@ type IsoTransfer struct {
 
 // failOnClose force-completes the transfer as cancelled when the handle is
 // closed and no real completion can arrive.
-func (t *IsoTransfer) failOnClose() { t.complete(krAborted, nil) }
+func (t *IsoTransfer) failOnClose() { t.complete(iokit.ReturnAborted, nil) }
 
 // SubmitIso submits an asynchronous isochronous transfer on the given endpoint.
 // All packets share buf, laid out back to back at the requested packetLengths,

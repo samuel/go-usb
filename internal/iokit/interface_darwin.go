@@ -27,13 +27,15 @@ const (
 	vtWriteIsochPipeAsync             = 36
 
 	// IOUSBInterfaceInterface650 bulk-stream methods. The base indices above are
-	// unchanged in 650.
-	vtSupportsStreams         = 65
-	vtCreateStreams           = 66
-	vtGetConfiguredStreams    = 67
-	vtReadStreamsPipeAsyncTO  = 70
-	vtWriteStreamsPipeAsyncTO = 71
-	vtAbortStreamsPipe        = 72
+	// unchanged in 650. The header's iOS-only SetIdlePolicy, OverrideIdlePolicy,
+	// and GetInterfaceAsyncNotificationPort entries are absent on macOS, so they
+	// do not count toward these indices.
+	vtSupportsStreams         = 62
+	vtCreateStreams           = 63
+	vtGetConfiguredStreams    = 64
+	vtReadStreamsPipeAsyncTO  = 67
+	vtWriteStreamsPipeAsyncTO = 68
+	vtAbortStreamsPipe        = 69
 )
 
 // isocFrame mirrors IOUSBIsocFrame, one isochronous packet's status and lengths.
@@ -378,14 +380,15 @@ func (in *Interface) submitStream(vtIndex int, endpoint uint8, streamID uint32, 
 	return nil
 }
 
-// AbortStreams aborts every in-flight stream transfer on the endpoint's pipe.
-func (in *Interface) AbortStreams(endpoint uint8) error {
+// AbortStreams aborts every in-flight transfer on one stream of the endpoint's
+// pipe.
+func (in *Interface) AbortStreams(endpoint uint8, streamID uint32) error {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
 		return fmt.Errorf("iokit: no pipe for endpoint %#x on interface %d", endpoint, in.num)
 	}
-	if kr := callIface(in.iface, vtAbortStreamsPipe, uintptr(ref)); kr != kernSuccess {
-		return fmt.Errorf("iokit: AbortStreamsPipe(ep %#x): %w", endpoint, ioReturnError(kr))
+	if kr := callIface(in.iface, vtAbortStreamsPipe, uintptr(ref), uintptr(streamID)); kr != kernSuccess {
+		return fmt.Errorf("iokit: AbortStreamsPipe(ep %#x stream %d): %w", endpoint, streamID, ioReturnError(kr))
 	}
 	return nil
 }

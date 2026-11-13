@@ -7,17 +7,6 @@ import (
 	"samuelks.com/usb/internal/iokit"
 )
 
-// IOReturn codes an async completion may report.
-const (
-	krSuccess       = 0x00000000
-	krAborted       = 0xe00002eb // kIOReturnAborted
-	krNoDeviceR     = 0xe00002c0 // kIOReturnNoDevice
-	krNotResponding = 0xe00002ed // kIOReturnNotResponding
-	krPipeStalled   = 0xe0004061 // kIOUSBPipeStalled
-	krOverrun       = 0xe0004060 // kIOReturnOverrun; more data than the buffer holds
-	krUnderrun      = 0xe0004063 // kIOUSBUnderrun; a short read, treated as success
-)
-
 // Transfer is an in-flight or completed asynchronous bulk or interrupt transfer.
 // Obtain one from DeviceHandle.SubmitBulk or SubmitInterrupt, then await it with
 // Wait, or select on Done and read Result.
@@ -27,6 +16,7 @@ type Transfer struct {
 	endpoint uint8
 	buf      []byte // kept alive while in flight; IN data lands here
 	isStream bool   // submitted by SubmitBulkStream
+	streamID uint32 // the stream, when isStream
 
 	done chan struct{}
 
@@ -39,7 +29,7 @@ type Transfer struct {
 
 // failOnClose force-completes the transfer as cancelled when the handle is
 // closed and no real completion can arrive.
-func (t *Transfer) failOnClose() { t.complete(krAborted, 0) }
+func (t *Transfer) failOnClose() { t.complete(iokit.ReturnAborted, 0) }
 
 // SubmitBulk submits an asynchronous bulk transfer on the given endpoint of a
 // claimed interface. For IN transfers the data lands in buf. Do not touch buf
@@ -114,15 +104,17 @@ func (t *Transfer) complete(result uint32, n int) {
 // statusFromIOReturn maps an IOKit completion code to a TransferStatus.
 func statusFromIOReturn(result uint32) TransferStatus {
 	switch result {
-	case krSuccess, krUnderrun:
+	case iokit.ReturnSuccess, iokit.ReturnUnderrun: // underrun is a short read
 		return TransferCompleted
-	case krAborted:
+	case iokit.ReturnAborted, iokit.USBTransactionReturned:
 		return TransferCancelled
-	case krPipeStalled:
+	case iokit.USBPipeStalled, iokit.USBHostPipeStalled:
 		return TransferStall
-	case krNoDeviceR, krNotResponding:
+	case iokit.ReturnTimeout, iokit.USBTransactionTimeout:
+		return TransferTimedOut
+	case iokit.ReturnNoDevice, iokit.ReturnNotResponding:
 		return TransferNoDevice
-	case krOverrun:
+	case iokit.ReturnOverrun: // more data than the buffer holds
 		return TransferOverflow
 	default:
 		return TransferError
@@ -154,7 +146,8 @@ func (t *Transfer) Result() (int, error) {
 // is closed. Cancelling a completed transfer does nothing.
 //
 // Cancel aborts the endpoint's pipe, which cancels every transfer in flight on
-// that endpoint, not only this one.
+// that endpoint, not only this one. For a bulk-stream transfer it aborts only
+// the transfer's stream.
 func (t *Transfer) Cancel() error {
 	t.mu.Lock()
 	done := t.completed
@@ -163,7 +156,7 @@ func (t *Transfer) Cancel() error {
 		return nil
 	}
 	if t.isStream {
-		return t.iface.AbortStreams(t.endpoint)
+		return t.iface.AbortStreams(t.endpoint, t.streamID)
 	}
 	return t.iface.AbortPipe(t.endpoint)
 }

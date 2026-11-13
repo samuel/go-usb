@@ -41,6 +41,32 @@ jobs:
             echo "GOARCH=$arch"; GOARCH=$arch go build ./...
           done
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: build (cgo-free, arm64 and amd64)
+        run: |
+          CGO_ENABLED=0 go build ./...
+          CGO_ENABLED=0 GOARCH=amd64 go build ./...
+
+      - name: vet
+        run: |
+          go vet ./...
+          go vet -tags usbhw ./...
+
+      - name: test (race detector)
+        run: go test -race ./...
+
+      - name: ABI golden file matches the SDK
+        run: |
+          go generate ./internal/iokit
+          git diff --exit-code -- internal/iokit/abi_golden_darwin_test.go
+
   lint:
     runs-on: ubuntu-latest
     steps:

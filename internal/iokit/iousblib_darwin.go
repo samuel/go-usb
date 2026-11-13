@@ -22,19 +22,32 @@ var (
 	ErrNoDevice = errors.New("iokit: no such device (disconnected)")
 )
 
+// IOReturn codes, from IOReturn.h, usb/USB.h, and
+// usb/IOUSBHostFamilyDefinitions.h. abi_golden_darwin_test.go pins them.
 const (
-	krExclusiveAccess = 0xe00002c5
-	krNoDevice        = 0xe00002c0
+	ReturnSuccess         uint32 = 0x00000000 // kIOReturnSuccess
+	ReturnNoDevice        uint32 = 0xe00002c0 // kIOReturnNoDevice
+	ReturnExclusiveAccess uint32 = 0xe00002c5 // kIOReturnExclusiveAccess
+	ReturnTimeout         uint32 = 0xe00002d6 // kIOReturnTimeout
+	ReturnUnderrun        uint32 = 0xe00002e7 // kIOReturnUnderrun
+	ReturnOverrun         uint32 = 0xe00002e8 // kIOReturnOverrun
+	ReturnAborted         uint32 = 0xe00002eb // kIOReturnAborted
+	ReturnNotResponding   uint32 = 0xe00002ed // kIOReturnNotResponding
+
+	USBPipeStalled         uint32 = 0xe000404f // kIOUSBPipeStalled
+	USBTransactionReturned uint32 = 0xe0004050 // kIOUSBTransactionReturned
+	USBTransactionTimeout  uint32 = 0xe0004051 // kIOUSBTransactionTimeout
+	USBHostPipeStalled     uint32 = 0xe0005000 // kUSBHostReturnPipeStalled
 )
 
 // ioReturnError maps an IOReturn to an error, or nil for success.
 func ioReturnError(kr int32) error {
 	switch uint32(kr) {
-	case 0:
+	case ReturnSuccess:
 		return nil
-	case krExclusiveAccess:
+	case ReturnExclusiveAccess:
 		return ErrExclusiveAccess
-	case krNoDevice:
+	case ReturnNoDevice:
 		return ErrNoDevice
 	default:
 		return fmt.Errorf("IOReturn %#x", uint32(kr))
