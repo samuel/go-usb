@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,9 +69,11 @@ func sysfsNewDevice(sysfs fs.FS, path string) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	d.Descriptor, err = DecodeDescriptor(bytes.NewReader(descBytes))
-	if err != nil {
-		return nil, err
+	// A malformed descriptor leaves Descriptor nil rather than dropping the
+	// device, which for a hub would also drop everything behind it.
+	if d.Descriptor, err = DecodeDescriptor(bytes.NewReader(descBytes)); err != nil {
+		slog.Warn("usb: malformed descriptors", "path", path, "err", err)
+		d.Descriptor = nil
 	}
 
 	d.Class, err = coerceIntWithError[DeviceClass](so.readInt64("bDeviceClass", 16))
@@ -157,20 +160,25 @@ func sysfsNewDevice(sysfs fs.FS, path string) (*Device, error) {
 		if name == "" || !unicode.IsDigit(rune(name[0])) {
 			continue
 		}
+		// A bad entry, such as a device unplugged mid-walk, is logged and
+		// skipped so the rest of the tree is still returned.
 		isInterface, err := fileExists(sysfs, filepath.Join(p, "bInterfaceClass"))
 		if err != nil {
-			return nil, err
+			slog.Warn("usb: skipping sysfs entry", "path", p, "err", err)
+			continue
 		}
 		if isInterface {
 			iface, err := sysfsNewInterface(sysfs, p)
 			if err != nil {
-				return nil, err
+				slog.Warn("usb: skipping interface", "path", p, "err", err)
+				continue
 			}
 			d.Interfaces = append(d.Interfaces, iface)
 		} else {
 			child, err := sysfsNewDevice(sysfs, p)
 			if err != nil {
-				return nil, err
+				slog.Warn("usb: skipping device", "path", p, "err", err)
+				continue
 			}
 			d.Children = append(d.Children, child)
 		}
@@ -220,7 +228,7 @@ func sysfsNewInterface(sysfs fs.FS, path string) (*Interface, error) {
 	if err != nil {
 		return nil, err
 	}
-	iface.NumEndpoints, err = coerceIntWithError[int](so.readInt64("bNumEndpoints", 10))
+	iface.NumEndpoints, err = coerceIntWithError[int](so.readInt64("bNumEndpoints", 16))
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +417,8 @@ func sysfsEnumerateDevices(ctx context.Context, path string) ([]*Device, error) 
 		if strings.HasPrefix(name, "usb") {
 			rootDev, err := sysfsNewDevice(sysfs, m)
 			if err != nil {
-				return nil, err
+				slog.Warn("usb: skipping root hub", "path", m, "err", err)
+				continue
 			}
 			roots = append(roots, rootDev)
 		}

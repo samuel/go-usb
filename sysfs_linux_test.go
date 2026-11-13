@@ -46,7 +46,7 @@ func TestSysfsNewInterfaceParsesEndpoints(t *testing.T) {
 		p + "/bInterfaceClass":    {Data: []byte("03\n")},
 		p + "/bInterfaceSubClass": {Data: []byte("01\n")},
 		p + "/bInterfaceProtocol": {Data: []byte("02\n")},
-		p + "/bNumEndpoints":      {Data: []byte("2\n")},
+		p + "/bNumEndpoints":      {Data: []byte("02\n")},
 		p + "/driver":             {Data: []byte("../../../bus/usb/drivers/usbhid"), Mode: fs.ModeSymlink},
 		// Endpoints, out of lexical order to exercise the sort.
 		p + "/ep_02/bEndpointAddress": {Data: []byte("02\n")},
@@ -89,7 +89,7 @@ func TestSysfsFindDevNodesStorageAndSerial(t *testing.T) {
 		p + "/bInterfaceClass":    {Data: []byte("08\n")},
 		p + "/bInterfaceSubClass": {Data: []byte("06\n")},
 		p + "/bInterfaceProtocol": {Data: []byte("50\n")},
-		p + "/bNumEndpoints":      {Data: []byte("2\n")},
+		p + "/bNumEndpoints":      {Data: []byte("02\n")},
 		p + "/driver":             {Data: []byte("usb-storage"), Mode: fs.ModeSymlink},
 		// usb-storage exposes a SCSI host plus a serial node directly.
 		p + "/host5/x": {Data: []byte("")},
@@ -117,7 +117,7 @@ func TestSysfsFindHIDNodes(t *testing.T) {
 		p + "/bInterfaceClass":    {Data: []byte("03\n")},
 		p + "/bInterfaceSubClass": {Data: []byte("01\n")},
 		p + "/bInterfaceProtocol": {Data: []byte("01\n")},
-		p + "/bNumEndpoints":      {Data: []byte("1\n")},
+		p + "/bNumEndpoints":      {Data: []byte("01\n")},
 		p + "/driver":             {Data: []byte("usbhid"), Mode: fs.ModeSymlink},
 		hid + "/hidraw/hidraw0/x": {Data: []byte("")},
 		hid + "/input/input7/x":   {Data: []byte("")},
@@ -164,5 +164,100 @@ func TestSysfsNewDeviceMaxPowerAndWakeup(t *testing.T) {
 	}
 	if d.USBVersion != "2.00" {
 		t.Errorf("USBVersion = %q, want 2.00", d.USBVersion)
+	}
+}
+
+// TestSysfsObjectKernelFormatting pins the parsing of attributes as the kernel
+// formats them in drivers/usb/core/sysfs.c: hex with no prefix, space padding,
+// and a trailing newline that must not be stripped from binary attributes.
+func TestSysfsObjectKernelFormatting(t *testing.T) {
+	m := fstest.MapFS{
+		"d/bNumEndpoints":     {Data: []byte("0a\n")}, // %02x
+		"d/bNumInterfaces":    {Data: []byte(" 1\n")}, // %2d
+		"d/bmAttributes":      {Data: []byte("e0\n")}, // %2x
+		"d/bAlternateSetting": {Data: []byte(" 3\n")}, // %2d
+		"d/descriptors":       {Data: []byte{0x07, 0x0a}},
+		"d/product":           {Data: []byte("Widget \n")},
+	}
+	so := sysfsObject{fs: m, basePath: "d"}
+	ints := []struct {
+		name string
+		base int
+		want int64
+	}{
+		{"bNumEndpoints", 16, 10},
+		{"bNumInterfaces", 10, 1},
+		{"bmAttributes", 16, 0xe0},
+		{"bAlternateSetting", 10, 3},
+	}
+	for _, tt := range ints {
+		got, err := so.readInt64(tt.name, tt.base)
+		if err != nil || got != tt.want {
+			t.Errorf("readInt64(%s) = %d, %v; want %d", tt.name, got, err, tt.want)
+		}
+	}
+	raw, err := so.readAttr("descriptors")
+	if err != nil || !slices.Equal(raw, []byte{0x07, 0x0a}) {
+		t.Errorf("readAttr(descriptors) = % x, %v; want 07 0a", raw, err)
+	}
+	if s, err := so.readString("product"); err != nil || s != "Widget " {
+		t.Errorf("readString(product) = %q, %v; want \"Widget \"", s, err)
+	}
+}
+
+// bNumEndpoints is printed as %02x, so counts of 10 and up are hex digits.
+func TestSysfsNewInterfaceHexEndpointCount(t *testing.T) {
+	const p = "devices/1-1:1.0"
+	m := fstest.MapFS{
+		p + "/bInterfaceNumber":   {Data: []byte("00\n")},
+		p + "/bInterfaceClass":    {Data: []byte("ff\n")},
+		p + "/bInterfaceSubClass": {Data: []byte("00\n")},
+		p + "/bInterfaceProtocol": {Data: []byte("00\n")},
+		p + "/bNumEndpoints":      {Data: []byte("0f\n")},
+	}
+	iface, err := sysfsNewInterface(m, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iface.NumEndpoints != 15 {
+		t.Errorf("NumEndpoints = %d, want 15", iface.NumEndpoints)
+	}
+}
+
+// A device whose descriptors do not decode is kept with a nil Descriptor, so a
+// hub with a bad blob does not hide the devices behind it.
+func TestSysfsNewDeviceMalformedDescriptorKept(t *testing.T) {
+	devDesc := []byte{
+		18, 0x01, 0x00, 0x02, 0x09, 0x00, 0x00, 0x40,
+		0x6b, 0x1d, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	}
+	// An interface descriptor before any configuration is rejected.
+	bad := append(slices.Clone(devDesc), 9, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00)
+	attrs := func(m fstest.MapFS, p string, desc []byte) {
+		m[p+"/descriptors"] = &fstest.MapFile{Data: desc}
+		for k, v := range map[string]string{
+			"bDeviceClass": "09", "bDeviceSubClass": "00", "bDeviceProtocol": "00",
+			"idVendor": "1d6b", "idProduct": "0002", "version": " 2.00", "speed": "480",
+			"bMaxPower": "0mA", "maxchild": "4",
+		} {
+			m[p+"/"+k] = &fstest.MapFile{Data: []byte(v + "\n")}
+		}
+	}
+	const hub = "bus/usb/devices/usb1"
+	m := fstest.MapFS{}
+	attrs(m, hub, bad)
+	attrs(m, hub+"/1-1", devDesc)
+	d, err := sysfsNewDevice(m, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Descriptor != nil {
+		t.Errorf("Descriptor = %+v, want nil", d.Descriptor)
+	}
+	if d.VendorID != 0x1d6b {
+		t.Errorf("VendorID = %04x, want 1d6b", d.VendorID)
+	}
+	if len(d.Children) != 1 || d.Children[0].Descriptor == nil {
+		t.Errorf("Children = %+v, want one child with a decoded descriptor", d.Children)
 	}
 }

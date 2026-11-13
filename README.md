@@ -122,6 +122,12 @@ devices). `Name` resolves a display name from the first `NameSource` that knows
 the device (both `*usbids.IDs` and `*usbids.HWDB` implement it), falling back to
 the device's own descriptor strings; `cmd/lsusb -v` renders the full tree.
 
+On Linux, enumeration is best-effort per device: a device or interface that
+cannot be read (for example one unplugged mid-walk) is logged with `slog` and
+skipped along with its subtree, and the rest of the tree is still returned. A
+device whose descriptors are malformed is kept with a nil `Descriptor`, so the
+devices behind a hub are not lost.
+
 ### Open a device and perform a transfer
 
 ```go

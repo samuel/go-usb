@@ -28,6 +28,13 @@ func TestSysfsEnumerateDevicesTree(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// writeAttrs writes text attributes the way the kernel formats them, with a
+	// trailing newline.
+	writeAttrs := func(dir string, attrs map[string]string) {
+		for k, v := range attrs {
+			write(dir, k, v+"\n")
+		}
+	}
 	symlink := func(target, linkDir, linkName string) {
 		if err := os.Symlink(target, filepath.Join(linkDir, linkName)); err != nil {
 			t.Fatal(err)
@@ -41,6 +48,14 @@ func TestSysfsEnumerateDevicesTree(t *testing.T) {
 			vid, 0x00, pid, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
 		})
 	}
+	// A full HID keyboard blob: device, config, interface, and an interrupt IN
+	// endpoint with bInterval=10, so the blob ends in 0x0a, the byte a newline
+	// trim would drop.
+	hidDesc := devDesc(0x6d, 0x2b) + string([]byte{
+		9, 0x02, 25, 0x00, 0x01, 0x01, 0x00, 0xa0, 0x31,
+		9, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
+		7, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0a,
+	})
 
 	// Root hub usb1 lives under a host-controller directory, whose "driver"
 	// symlink names the controller driver.
@@ -48,41 +63,39 @@ func TestSysfsEnumerateDevicesTree(t *testing.T) {
 	symlink("xhci_hcd", xhci, "driver")
 	usb1 := mkdir("devices", "xhci", "usb1")
 	write(usb1, "descriptors", devDesc(0x6b, 0x02))
-	for k, v := range map[string]string{
+	writeAttrs(usb1, map[string]string{
 		"bDeviceClass": "09", "bDeviceSubClass": "00", "bDeviceProtocol": "00",
 		"idVendor": "1d6b", "idProduct": "0002", "version": " 2.00", "speed": "480",
-		"bMaxPower": "0mA", "maxchild": "4", "bNumInterfaces": "1", "busnum": "1", "devnum": "1",
-	} {
-		write(usb1, k, v)
-	}
+		"bMaxPower": "0mA", "maxchild": "4", "bNumInterfaces": " 1", "bmAttributes": "e0",
+		"busnum": "1", "devnum": "1",
+	})
 
 	// Child device 1-1, an HID keyboard, under the root hub.
 	dev := mkdir("devices", "xhci", "usb1", "1-1")
-	write(dev, "descriptors", devDesc(0x6d, 0x2b))
-	for k, v := range map[string]string{
+	write(dev, "descriptors", hidDesc)
+	writeAttrs(dev, map[string]string{
 		"bDeviceClass": "00", "bDeviceSubClass": "00", "bDeviceProtocol": "00",
 		"idVendor": "046d", "idProduct": "c52b", "version": " 2.00", "speed": "12",
-		"bMaxPower": "98mA", "maxchild": "0", "bNumInterfaces": "1", "busnum": "1", "devnum": "4",
-	} {
-		write(dev, k, v)
-	}
+		"bMaxPower": "98mA", "maxchild": "0", "bNumInterfaces": " 1", "bmAttributes": "a0",
+		"busnum": "1", "devnum": "4", "manufacturer": "Logitech", "product": "USB Receiver",
+	})
 
 	// Interface 0 of the child, with a bound driver and one interrupt endpoint.
 	iface := mkdir("devices", "xhci", "usb1", "1-1", "1-1:1.0")
-	for k, v := range map[string]string{
-		"bInterfaceNumber": "00", "bInterfaceClass": "03", "bInterfaceSubClass": "01",
-		"bInterfaceProtocol": "01", "bNumEndpoints": "1",
-	} {
-		write(iface, k, v)
-	}
+	writeAttrs(iface, map[string]string{
+		"bInterfaceNumber": "00", "bAlternateSetting": " 0", "bInterfaceClass": "03",
+		"bInterfaceSubClass": "01", "bInterfaceProtocol": "01", "bNumEndpoints": "01",
+	})
 	symlink("usbhid", iface, "driver")
 	ep := mkdir("devices", "xhci", "usb1", "1-1", "1-1:1.0", "ep_81")
-	for k, v := range map[string]string{
+	writeAttrs(ep, map[string]string{
 		"bEndpointAddress": "81", "bmAttributes": "03", "wMaxPacketSize": "0008",
 		"bInterval": "0a", "type": "Interrupt",
-	} {
-		write(ep, k, v)
-	}
+	})
+
+	// Device 1-2 was unplugged mid-walk: its directory is left with no
+	// attributes. It must be skipped without failing the enumeration.
+	mkdir("devices", "xhci", "usb1", "1-2")
 
 	// The bus view, whose entries are symlinks into devices/. Only the "usb*"
 	// entry is treated as a root.
@@ -114,6 +127,23 @@ func TestSysfsEnumerateDevicesTree(t *testing.T) {
 	child := root.Children[0]
 	if child.VendorID != 0x046d || child.ProductID != 0xc52b {
 		t.Errorf("child = %04x:%04x, want 046d:c52b", child.VendorID, child.ProductID)
+	}
+	if child.NumInterfaces != 1 {
+		t.Errorf("child NumInterfaces = %d, want 1", child.NumInterfaces)
+	}
+	if child.Manufacturer != "Logitech" || child.Product != "USB Receiver" {
+		t.Errorf("child strings = %q/%q, want Logitech/USB Receiver", child.Manufacturer, child.Product)
+	}
+	if child.Descriptor == nil || len(child.Descriptor.Configurations) != 1 {
+		t.Fatalf("child descriptor = %+v, want one configuration", child.Descriptor)
+	}
+	cfg := child.Descriptor.Configurations[0]
+	if len(cfg.Interfaces) != 1 || len(cfg.Interfaces[0].AltSettings) != 1 ||
+		len(cfg.Interfaces[0].AltSettings[0].Endpoints) != 1 {
+		t.Fatalf("child config = %+v, want one interface with one endpoint", cfg)
+	}
+	if e := cfg.Interfaces[0].AltSettings[0].Endpoints[0]; e.EndpointAddress != 0x81 || e.Interval != 10 {
+		t.Errorf("descriptor endpoint = %+v, want addr 0x81 interval 10", e)
 	}
 	if child.MaxPowerMilliAmps != 98 || child.DevPath != "/dev/bus/usb/001/004" || child.Port != 1 {
 		t.Errorf("child power=%d devpath=%q port=%d, want 98 /dev/bus/usb/001/004 1",
