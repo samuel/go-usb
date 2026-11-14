@@ -147,10 +147,7 @@ func NewHotplugReader(onArrive, onLeave func(HotplugDevice)) (*HotplugReader, []
 	}
 
 	r.rl = &runLoop{}
-	if err := r.rl.start(ioNotificationPortGetRunLoopSource(port)); err != nil {
-		_ = r.Stop() // cleanup on the error path
-		return nil, nil, err
-	}
+	r.rl.start(ioNotificationPortGetRunLoopSource(port))
 	return r, existing, nil
 }
 

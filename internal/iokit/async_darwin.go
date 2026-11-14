@@ -117,7 +117,6 @@ func unregisterCompletion(id CompletionID) {
 // delivers completions by running the loop. There is one runLoop per Device.
 type runLoop struct {
 	startOnce sync.Once
-	startErr  error
 
 	// mu also serializes every CF call on ref, so stop cannot release it while
 	// another call is using it.
@@ -133,7 +132,7 @@ const runLoopTickSeconds = 0.25
 
 // start launches the run-loop thread and adds an event source, which keeps the
 // loop alive and delivers completions. It blocks until the loop is running.
-func (r *runLoop) start(source uintptr) error {
+func (r *runLoop) start(source uintptr) {
 	r.startOnce.Do(func() {
 		r.done = make(chan struct{})
 		ready := make(chan struct{})
@@ -163,7 +162,6 @@ func (r *runLoop) start(source uintptr) error {
 		}()
 		<-ready
 	})
-	return r.startErr
 }
 
 // addSource adds another event source, such as a newly claimed interface's, and

@@ -35,9 +35,7 @@ func TestSpikeAsyncControl(t *testing.T) {
 			t.Fatalf("createAsyncEventSource: %v", err)
 		}
 		var rl runLoop
-		if err := rl.start(source); err != nil {
-			t.Fatalf("runLoop.start: %v", err)
-		}
+		rl.start(source)
 		defer rl.stop()
 
 		type result struct {

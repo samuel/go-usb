@@ -332,14 +332,6 @@ func (d *Device) removeInterfaceSource(in *Interface) {
 	in.source = 0
 }
 
-// StopAsync stops the async run loop and joins its thread, so no further
-// completion callback can fire. It is idempotent.
-func (d *Device) StopAsync() {
-	if d.rl != nil {
-		d.rl.stop()
-	}
-}
-
 // startAsync creates the device's async event source and starts the run-loop
 // thread. The device source keeps the loop alive; EnsureInterfaceAsync adds the
 // interface sources.
@@ -351,7 +343,7 @@ func (d *Device) startAsync() error {
 			return
 		}
 		d.rl = &runLoop{}
-		d.asyncErr = d.rl.start(source)
+		d.rl.start(source)
 	})
 	return d.asyncErr
 }

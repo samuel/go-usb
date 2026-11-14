@@ -17,9 +17,7 @@ func TestRunLoopLifecycle(t *testing.T) {
 			t.Fatal("IONotificationPortCreate failed")
 		}
 		r := &runLoop{}
-		if err := r.start(ioNotificationPortGetRunLoopSource(base)); err != nil {
-			t.Fatal(err)
-		}
+		r.start(ioNotificationPortGetRunLoopSource(base))
 		src := ioNotificationPortGetRunLoopSource(extra)
 		r.addSource(src)
 		r.removeSource(src)
