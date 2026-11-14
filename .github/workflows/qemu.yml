@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86
 
       - name: Install qemu-test
-        run: go install github.com/samuel/qemu-test@latest
+        run: go install samuelks.com/qemu-test@latest
 
       - name: Run Tier-2 suite
         run: ./run-qemu-tests.sh -- -timeout 12m
