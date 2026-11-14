@@ -145,8 +145,8 @@ func TestHandleQueries(t *testing.T) {
 		if _, err := h.KernelDriver(ctx, 200); err == nil {
 			t.Errorf("%04x:%04x: KernelDriver(200) succeeded", d.VendorID, d.ProductID)
 		}
-		if err := h.DetachKernelDriver(ctx, 0); !errors.Is(err, ErrUnsupported) {
-			t.Errorf("DetachKernelDriver = %v, want ErrUnsupported", err)
+		if _, err := h.HubPortInfo(ctx); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("HubPortInfo = %v, want ErrUnsupported", err)
 		}
 		if err := h.Close(); err != nil {
 			t.Errorf("%04x:%04x: Close: %v", d.VendorID, d.ProductID, err)

@@ -39,6 +39,7 @@ int main(void) {
 	VT(IOUSBDeviceInterface500, CreateInterfaceIterator);
 	VT(IOUSBDeviceInterface500, DeviceRequestAsyncTO);
 	VT(IOUSBDeviceInterface500, USBDeviceAbortPipeZero);
+	VT(IOUSBDeviceInterface500, USBDeviceReEnumerate);
 	printf("}\n\n");
 
 	printf("// goldenInterfaceVtable holds IOUSBInterfaceInterface650 method indices.\n");
@@ -94,6 +95,12 @@ int main(void) {
 	OFF(IOUSBDevRequestTO, wLenDone);
 	OFF(IOUSBDevRequestTO, noDataTimeout);
 	OFF(IOUSBDevRequestTO, completionTimeout);
+	printf("}\n\n");
+
+	printf("// goldenOptions holds option bit masks.\n");
+	printf("var goldenOptions = map[string]uint32{\n");
+	RET(kUSBReEnumerateCaptureDeviceMask);
+	RET(kUSBReEnumerateReleaseDeviceMask);
 	printf("}\n\n");
 
 	printf("// goldenIOReturn holds IOReturn codes.\n");

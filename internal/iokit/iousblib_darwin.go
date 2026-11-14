@@ -3,6 +3,7 @@ package iokit
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -98,6 +99,19 @@ const (
 
 	// vtUSBDeviceAbortPipeZero aborts the transfers queued on endpoint zero.
 	vtUSBDeviceAbortPipeZero = 33
+
+	vtUSBDeviceReEnumerate = 37
+)
+
+// USBDeviceReEnumerate options, from USB.h's USBReEnumerateOptions.
+const (
+	// ReEnumerateCapture terminates the kernel drivers of the device and of
+	// its interfaces, except mass-storage interfaces, so a user client can
+	// claim them.
+	ReEnumerateCapture uint32 = 1 << 30
+	// ReEnumerateRelease returns a captured device to the system, which
+	// reloads its drivers.
+	ReEnumerateRelease uint32 = 1 << 29
 )
 
 // controlTimeoutMs bounds a Control call through the request's no-data and
@@ -213,8 +227,9 @@ type ioUSBDevRequestTO struct {
 
 // Device is an IOUSBDeviceInterface. It is not safe for concurrent use.
 type Device struct {
-	dev unsafe.Pointer // IOUSBDeviceInterface**
-	loc uint32         // locationID
+	dev     unsafe.Pointer // IOUSBDeviceInterface**
+	loc     uint32         // locationID
+	entryID uint64         // the IOUSBHostDevice's registry entry ID
 	// opened reports whether USBDeviceOpen succeeded. Without it the device
 	// still serves control transfers and queries, but not configuration
 	// changes or a reset.
@@ -248,7 +263,7 @@ func OpenDevice(locationID uint32) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Device{dev: iface, loc: locationID, opened: true}
+	d := &Device{dev: iface, loc: locationID, entryID: registryEntryID(svc), opened: true}
 	if kr := callIface(iface, vtUSBDeviceOpen); kr != kernSuccess {
 		if uint32(kr) != ReturnExclusiveAccess {
 			releaseIface(iface)
@@ -258,6 +273,10 @@ func OpenDevice(locationID uint32) (*Device, error) {
 	}
 	return d, nil
 }
+
+// EntryID returns the registry entry ID of the device's IOUSBHostDevice. It
+// changes when the device re-enumerates.
+func (d *Device) EntryID() uint64 { return d.entryID }
 
 // Opened reports whether the device was opened exclusively. See OpenDevice.
 func (d *Device) Opened() bool { return d.opened }
@@ -473,6 +492,25 @@ func (d *Device) InterfaceOwner(ifaceNum int) (string, error) {
 func (d *Device) SetConfiguration(cfg uint8) error {
 	if kr := callIface(d.dev, vtSetConfiguration, uintptr(cfg)); kr != kernSuccess {
 		return fmt.Errorf("iokit: SetConfiguration failed: %w", ioReturnError(kr))
+	}
+	return nil
+}
+
+// ReEnumerate makes the system re-enumerate the device, as if unplugged and
+// plugged back in, which invalidates this Device and its interfaces. With
+// ReEnumerateCapture or ReEnumerateRelease the device need not be open, but
+// the process must run as root or hold the com.apple.vm.device-access
+// entitlement (see CaptureAllowed); without either, IOKit reports success
+// and does nothing.
+func (d *Device) ReEnumerate(options uint32) error {
+	if options&(ReEnumerateCapture|ReEnumerateRelease) != 0 && os.Geteuid() != 0 {
+		// An entitled process must have the device authorized first.
+		if err := d.authorize(); err != nil {
+			return err
+		}
+	}
+	if kr := callIface(d.dev, vtUSBDeviceReEnumerate, uintptr(options)); kr != kernSuccess {
+		return fmt.Errorf("iokit: USBDeviceReEnumerate failed: %w", ioReturnError(kr))
 	}
 	return nil
 }

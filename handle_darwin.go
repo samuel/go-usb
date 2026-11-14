@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"samuelks.com/usb/internal/iokit"
 )
 
 // DeviceHandle is an open handle to a USB device, through which transfers and
@@ -26,15 +28,21 @@ import (
 // the handle is shared: control transfers, interface claims, and queries work,
 // but SetConfiguration and Reset fail with ErrAccess.
 //
-// The kernel-driver, hub-port, privilege, and DMA-buffer operations have no
-// IOKit equivalent and return an error wrapping ErrUnsupported.
+// Detaching kernel drivers captures the whole device; see DetachKernelDriver.
+// The hub-port, privilege, and DMA-buffer operations have no IOKit equivalent
+// and return an error wrapping ErrUnsupported.
 type DeviceHandle struct {
-	dev *Device
+	dev        *Device
+	loc        uint32 // locationID
+	autoDetach bool
 
 	mu     sync.Mutex
 	idev   ioDevice
 	ifaces map[int]ioInterface // claimed interfaces, by bInterfaceNumber
 	closed bool
+	// captured reports that the handle captured the device from its kernel
+	// drivers, so Close must release it.
+	captured bool
 
 	// closing is set when Close begins, so the transfers it aborts report
 	// ErrHandleClosed. Completions read it without taking mu, which Close holds.
@@ -73,7 +81,6 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	// WithAutoDetachKernelDriver has no macOS equivalent and is ignored.
 	loc, err := parseLocationID(d.DevPath)
 	if err != nil {
 		return nil, err
@@ -83,10 +90,12 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 		return nil, fmt.Errorf("usb: failed to open %s: %w", d.DevPath, err)
 	}
 	return &DeviceHandle{
-		dev:      d,
-		idev:     idev,
-		ifaces:   map[int]ioInterface{},
-		inflight: map[asyncTransfer]struct{}{},
+		dev:        d,
+		loc:        loc,
+		autoDetach: cfg.autoDetach,
+		idev:       idev,
+		ifaces:     map[int]ioInterface{},
+		inflight:   map[asyncTransfer]struct{}{},
 	}, nil
 }
 
@@ -106,9 +115,10 @@ func parseLocationID(devPath string) (uint32, error) {
 // Device returns the Device this handle was opened from.
 func (h *DeviceHandle) Device() *Device { return h.dev }
 
-// Close aborts in-flight transfers, releases every claimed interface, and
-// closes the device. Every transfer has completed when it returns, those it
-// aborted with ErrHandleClosed. It is idempotent.
+// Close aborts in-flight transfers, releases every claimed interface, returns
+// a captured device to its kernel drivers, waiting for it to re-enumerate,
+// and closes the device. Every transfer has completed when it returns, those
+// it aborted with ErrHandleClosed. It is idempotent.
 func (h *DeviceHandle) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -121,9 +131,26 @@ func (h *DeviceHandle) Close() error {
 	// Control transfers belong to no interface; drain them while the run loop
 	// still delivers their completions.
 	h.drain(h.inflightOwnedBy(func(in ioInterface) bool { return in == nil }), func() {})
+	var releasedID uint64 // the device object a release replaces
+	if h.captured {
+		oldID := h.idev.EntryID()
+		if err := h.idev.ReEnumerate(iokit.ReEnumerateRelease); err != nil {
+			errs = append(errs, fmt.Errorf("usb: failed to release captured device: %w", err))
+		} else {
+			releasedID = oldID
+		}
+		h.captured = false
+	}
 	// Closing the device also stops the run loop.
 	if err := h.idev.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("usb: failed to close device: %w", err))
+	}
+	// Wait for the released device to come back with its drivers, so it can
+	// be reopened as soon as Close returns.
+	if releasedID != 0 {
+		if err := awaitReEnumerated(h.loc, releasedID, reEnumerateTimeout); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -271,7 +298,9 @@ func ctxTimeoutMs(ctx context.Context) uint32 {
 
 // ClaimInterface opens an interface so its endpoints can be used. It fails when a
 // kernel driver already owns the interface exclusively, which is the case for
-// most interfaces on a typical Mac.
+// most interfaces on a typical Mac, unless the handle was opened with
+// WithAutoDetachKernelDriver, which then captures the device first (see
+// DetachKernelDriver).
 func (h *DeviceHandle) ClaimInterface(ctx context.Context, ifaceNum int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -283,6 +312,9 @@ func (h *DeviceHandle) ClaimInterface(ctx context.Context, ifaceNum int) error {
 	}
 	if _, ok := h.ifaces[ifaceNum]; ok {
 		return nil
+	}
+	if h.autoDetach && h.driverBound(ifaceNum) {
+		return h.captureAndClaim(ctx, ifaceNum)
 	}
 	in, err := h.idev.OpenInterface(ifaceNum)
 	if err != nil {

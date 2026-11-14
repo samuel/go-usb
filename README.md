@@ -51,7 +51,7 @@ platforms.
 | Zero-copy DMA buffers (`libusb_dev_mem_alloc`) | `AllocDMABuffer`, `FreeDMABuffer` |
 | Bus / port / parent topology | `Device.BusNum`/`DevNum`/`Port`/`Children`, `cmd/lsusb -t` |
 | Vendor/product/class names | `usbids` package: `LoadIDs` (`usb.ids`) + `LoadHWDB` (udev hwdb fallback), `(*IDs).ClassName`; `(*Device).Name(sources...)` |
-| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver, hub-port, privilege, and DMA-buffer methods return `ErrUnsupported` |
+| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver detach captures the whole device (root); hub-port, privilege, and DMA-buffer methods return `ErrUnsupported` |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
 | Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
@@ -90,9 +90,16 @@ platforms.
   them as untested. **Hotplug** (`HotplugEvents`) works via IOKit matching
   notifications (future-only, like Linux). The handle has every Linux method, so
   code compiles on both: `Speed`, `ConnectInfo`, `KernelDriver`, and
-  `Capabilities` (only `CapNoPacketSizeLim`) work, and the kernel-driver
-  detach/attach, hub-port, `DropPrivileges`, and DMA-buffer methods return an
-  error wrapping `usb.ErrUnsupported`. `Close`, `ReleaseInterface`,
+  `Capabilities` (only `CapNoPacketSizeLim`) work, and the hub-port,
+  `DropPrivileges`, and DMA-buffer methods return an error wrapping
+  `usb.ErrUnsupported`. **Kernel drivers** are detached per device, not per
+  interface: `DetachKernelDriver` (and `WithAutoDetachKernelDriver`) *captures*
+  the device, terminating the drivers of the device and all its interfaces
+  except mass-storage ones, and `AttachKernelDriver`, `Close`, or the process
+  exiting returns it, after which the device re-enumerates. Capturing needs root
+  or the `com.apple.vm.device-access` entitlement; without either it fails with
+  `usb.ErrAccess` (IOKit itself would report success and do nothing). The
+  entitlement path is untested. `Close`, `ReleaseInterface`,
   and `Reset` abort and complete the affected in-flight async transfers before
   returning, and `SetConfiguration` refuses while any interface is claimed (as
   on Linux).
@@ -269,7 +276,8 @@ _, _ = t.Wait(ctx)
 
 Use `WithAutoDetachKernelDriver()` to have `ClaimInterface` detach a bound kernel
 driver automatically (and `Close` reattach it). `Close` reattaches only a driver
-that was actually bound, so an interface you left unbound stays unbound:
+that was actually bound, so an interface you left unbound stays unbound. On
+macOS this captures the whole device, as `DetachKernelDriver` does there:
 
 ```go
 h, err := dev.Open(usb.WithAutoDetachKernelDriver())
@@ -336,8 +344,9 @@ h.DropPrivileges(ctx, 1<<0)
 ```
 
 `Capabilities` returns a mask of the `Cap*` constants (the usbfs
-`USBDEVFS_CAP_*` bits). Of the methods above, only `SetConfiguration`,
-`ActiveConfiguration`, `Reset`, and `ConnectInfo` work on macOS; the rest return
+`USBDEVFS_CAP_*` bits). Of the methods above, `SetConfiguration`,
+`ActiveConfiguration`, `Reset`, `ConnectInfo`, and the kernel-driver methods
+work on macOS, the last capturing the whole device; the rest return
 `ErrUnsupported` there.
 
 `Reset` re-enumerates the device: if its descriptors are unchanged the handle

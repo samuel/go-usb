@@ -21,6 +21,9 @@ type ioDevice interface {
 	Speed() (uint8, error)
 	Address() (uint16, error)
 	InterfaceOwner(ifaceNum int) (string, error)
+	// EntryID identifies the device object; it changes on re-enumeration.
+	EntryID() uint64
+	ReEnumerate(options uint32) error
 }
 
 // ioInterface is a claimed IOUSBLib interface.

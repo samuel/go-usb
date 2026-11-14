@@ -101,24 +101,6 @@ func unsupported(op string) error {
 	return fmt.Errorf("usb: %s: %w", op, ErrUnsupported)
 }
 
-// DetachKernelDriver is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
-func (h *DeviceHandle) DetachKernelDriver(context.Context, int) error {
-	return unsupported("DetachKernelDriver")
-}
-
-// AttachKernelDriver is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
-func (h *DeviceHandle) AttachKernelDriver(context.Context, int) error {
-	return unsupported("AttachKernelDriver")
-}
-
-// DetachKernelDriverAndClaimInterface is not supported on macOS; it returns an
-// error wrapping ErrUnsupported.
-func (h *DeviceHandle) DetachKernelDriverAndClaimInterface(context.Context, int) error {
-	return unsupported("DetachKernelDriverAndClaimInterface")
-}
-
 // ClaimPort is not supported on macOS; it returns an error wrapping
 // ErrUnsupported.
 func (h *DeviceHandle) ClaimPort(context.Context, int) error {

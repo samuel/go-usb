@@ -89,6 +89,7 @@ func load() error {
 		purego.RegisterLibFunc(&cfUUIDGetConstantUUIDWithBytes, cf, "CFUUIDGetConstantUUIDWithBytes")
 		initUUIDs()
 		registerHotplug(io)
+		registerCapture(io)
 		if loadErr = registerAsync(cf); loadErr != nil {
 			return
 		}

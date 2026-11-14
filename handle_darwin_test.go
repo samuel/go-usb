@@ -484,15 +484,12 @@ func TestUnsupportedOps(t *testing.T) {
 	h := openFake(t, newFakeDevice())
 	ctx := context.Background()
 	ops := map[string]func() error{
-		"DetachKernelDriver":                  func() error { return h.DetachKernelDriver(ctx, 0) },
-		"AttachKernelDriver":                  func() error { return h.AttachKernelDriver(ctx, 0) },
-		"DetachKernelDriverAndClaimInterface": func() error { return h.DetachKernelDriverAndClaimInterface(ctx, 0) },
-		"ClaimPort":                           func() error { return h.ClaimPort(ctx, 1) },
-		"ReleasePort":                         func() error { return h.ReleasePort(ctx, 1) },
-		"HubPortInfo":                         func() error { _, err := h.HubPortInfo(ctx); return err },
-		"DropPrivileges":                      func() error { return h.DropPrivileges(ctx, 1) },
-		"AllocDMABuffer":                      func() error { _, err := h.AllocDMABuffer(64); return err },
-		"FreeDMABuffer":                       func() error { return h.FreeDMABuffer(nil) },
+		"ClaimPort":      func() error { return h.ClaimPort(ctx, 1) },
+		"ReleasePort":    func() error { return h.ReleasePort(ctx, 1) },
+		"HubPortInfo":    func() error { _, err := h.HubPortInfo(ctx); return err },
+		"DropPrivileges": func() error { return h.DropPrivileges(ctx, 1) },
+		"AllocDMABuffer": func() error { _, err := h.AllocDMABuffer(64); return err },
+		"FreeDMABuffer":  func() error { return h.FreeDMABuffer(nil) },
 	}
 	for name, op := range ops {
 		if err := op(); !errors.Is(err, ErrUnsupported) {

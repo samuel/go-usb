@@ -2,6 +2,7 @@ package usb
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -29,6 +30,12 @@ type fakeDevice struct {
 	speed   uint8
 	address uint16
 	owners  map[int]string
+	// keepOwners marks the interfaces whose drivers a capture leaves bound,
+	// as macOS does for mass storage.
+	keepOwners map[int]bool
+	// releasedOwners are the drivers a capture detached, restored on release.
+	releasedOwners map[int]string
+	entryID        uint64
 
 	mu sync.Mutex
 	// calls records the operations that change device or interface state, in
@@ -73,6 +80,7 @@ func newFakeDevice() *fakeDevice {
 		address:   7,
 		owners:    map[int]string{},
 		config:    1,
+		entryID:   1,
 		ifaces:    map[int]*fakeInterface{},
 		ensured:   map[ioInterface]bool{},
 	}
@@ -174,6 +182,50 @@ func (f *fakeDevice) Reset() error {
 	return nil
 }
 
+func (f *fakeDevice) EntryID() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.entryID
+}
+
+// ReEnumerate models a capture or release as observed on hardware. A capture
+// keeps the device object but ends this process's hold on its interfaces and
+// detaches the interface drivers, except those in keepOwners. A release
+// replaces the device object, under a new entry ID, and restores the drivers.
+func (f *fakeDevice) ReEnumerate(options uint32) error {
+	switch options {
+	case iokit.ReEnumerateCapture:
+		f.record("reenumerate capture")
+	case iokit.ReEnumerateRelease:
+		f.record("reenumerate release")
+	default:
+		f.record("reenumerate %#x", options)
+	}
+	f.mu.Lock()
+	ifaces := slices.Collect(maps.Values(f.ifaces))
+	f.ifaces = map[int]*fakeInterface{}
+	switch options {
+	case iokit.ReEnumerateCapture:
+		f.releasedOwners, f.owners = f.owners, map[int]string{}
+		for n, o := range f.releasedOwners {
+			if f.keepOwners[n] {
+				f.owners[n] = o
+			}
+		}
+	case iokit.ReEnumerateRelease:
+		f.owners, f.releasedOwners = f.releasedOwners, nil
+		f.entryID++
+	}
+	f.mu.Unlock()
+	for _, in := range ifaces {
+		in.mu.Lock()
+		in.closed = true
+		in.pending = nil
+		in.mu.Unlock()
+	}
+	return nil
+}
+
 func (f *fakeDevice) Speed() (uint8, error)    { return f.speed, nil }
 func (f *fakeDevice) Address() (uint16, error) { return f.address, nil }
 
@@ -181,6 +233,8 @@ func (f *fakeDevice) InterfaceOwner(ifaceNum int) (string, error) {
 	if _, ok := f.endpoints[ifaceNum]; !ok {
 		return "", fmt.Errorf("no interface %d", ifaceNum)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.owners[ifaceNum], nil
 }
 
@@ -391,6 +445,24 @@ func openFake(t *testing.T, f *fakeDevice, opts ...OpenOption) *DeviceHandle {
 	}
 	t.Cleanup(func() { h.Close() }) //nolint:errcheck // idempotent; tests check Close themselves
 	return h
+}
+
+// fakeCapture lets the process capture devices, or not, and makes a
+// re-enumeration return at once, recording each wait, for the test.
+func fakeCapture(t *testing.T, allowed bool) *[]uint64 {
+	t.Helper()
+	origAllowed, origAwait, origTimeout := captureAllowed, awaitReEnumerated, reEnumerateTimeout
+	var waited []uint64
+	captureAllowed = func() bool { return allowed }
+	awaitReEnumerated = func(_ uint32, oldID uint64, _ time.Duration) error {
+		waited = append(waited, oldID)
+		return nil
+	}
+	reEnumerateTimeout = 50 * time.Millisecond
+	t.Cleanup(func() {
+		captureAllowed, awaitReEnumerated, reEnumerateTimeout = origAllowed, origAwait, origTimeout
+	})
+	return &waited
 }
 
 // shortDrain shortens drainTimeout for the test.

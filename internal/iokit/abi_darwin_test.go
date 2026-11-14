@@ -51,6 +51,7 @@ func TestABIGolden(t *testing.T) {
 		"CreateInterfaceIterator":       vtCreateInterfaceIterator,
 		"DeviceRequestAsyncTO":          vtDeviceRequestAsyncTO,
 		"USBDeviceAbortPipeZero":        vtUSBDeviceAbortPipeZero,
+		"USBDeviceReEnumerate":          vtUSBDeviceReEnumerate,
 	})
 	checkGolden(t, "InterfaceVtable", goldenInterfaceVtable, map[string]int{
 		"CreateInterfaceAsyncEventSource": vtCreateInterfaceAsyncEventSource,
@@ -104,6 +105,11 @@ func TestABIGolden(t *testing.T) {
 		"IOUSBDevRequestTO.wLenDone":                   unsafe.Offsetof(req.wLenDone),
 		"IOUSBDevRequestTO.noDataTimeout":              unsafe.Offsetof(req.noDataTimeout),
 		"IOUSBDevRequestTO.completionTimeout":          unsafe.Offsetof(req.completionTimeout),
+	})
+
+	checkGolden(t, "Options", goldenOptions, map[string]uint32{
+		"kUSBReEnumerateCaptureDeviceMask": ReEnumerateCapture,
+		"kUSBReEnumerateReleaseDeviceMask": ReEnumerateRelease,
 	})
 
 	checkGolden(t, "IOReturn", goldenIOReturn, map[string]uint32{

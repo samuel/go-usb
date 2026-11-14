@@ -22,6 +22,7 @@ var goldenDeviceVtable = map[string]int{
 	"CreateInterfaceIterator":       28,
 	"DeviceRequestAsyncTO":          31,
 	"USBDeviceAbortPipeZero":        33,
+	"USBDeviceReEnumerate":          37,
 }
 
 // goldenInterfaceVtable holds IOUSBInterfaceInterface650 method indices.
@@ -77,6 +78,12 @@ var goldenFieldOffsets = map[string]uintptr{
 	"IOUSBDevRequestTO.wLenDone":                   16,
 	"IOUSBDevRequestTO.noDataTimeout":              20,
 	"IOUSBDevRequestTO.completionTimeout":          24,
+}
+
+// goldenOptions holds option bit masks.
+var goldenOptions = map[string]uint32{
+	"kUSBReEnumerateCaptureDeviceMask": 0x40000000,
+	"kUSBReEnumerateReleaseDeviceMask": 0x20000000,
 }
 
 // goldenIOReturn holds IOReturn codes.
