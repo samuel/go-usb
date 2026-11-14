@@ -32,8 +32,9 @@ type IsoTransfer struct {
 	packets   []IsoPacket
 }
 
-// failOnClose force-completes the transfer as cancelled when the handle is
-// closed and no real completion can arrive.
+// failOnClose force-completes the transfer as cancelled after teardown has
+// closed its interface, forgetting its IOKit completion. It does nothing if the
+// transfer already completed.
 func (t *IsoTransfer) failOnClose() {
 	t.cid.Forget()
 	t.complete(iokit.ReturnAborted, nil)

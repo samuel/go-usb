@@ -91,8 +91,9 @@ func findServiceByLocationID(loc uint32) uint32 {
 }
 
 // readConfigDescriptors returns the device's configuration descriptors, each
-// wTotalLength bytes as received from the bus, read through an unopened device
-// interface. It returns nil if they cannot be read.
+// wTotalLength bytes, copied from IOKit's cache through an unopened device
+// interface, so it does no device I/O and works for driver-owned devices. It
+// returns nil if they cannot be read.
 func readConfigDescriptors(svc uint32, numConfigs int) [][]byte {
 	if numConfigs <= 0 {
 		return nil

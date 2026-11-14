@@ -17,6 +17,8 @@ import (
 	"samuelks.com/usb/internal/usberr"
 )
 
+// USBFSSpeed is a device speed as USBDEVFS_GET_SPEED reports it (the kernel's
+// enum usb_device_speed).
 type USBFSSpeed int
 
 const (
@@ -29,7 +31,8 @@ const (
 	USBFSSpeedSuperPlus USBFSSpeed = 6
 )
 
-// See https://www.beyondlogic.org/usbnutshell/usb6.shtml
+// usbfsCtrlTransfer mirrors the kernel struct usbdevfs_ctrltransfer. The setup
+// fields are described at https://www.beyondlogic.org/usbnutshell/usb6.shtml.
 type usbfsCtrlTransfer struct {
 	// RequestType is bmRequestType: bit 7 the direction (1 = device to host),
 	// bits 6-5 the type (standard, class, vendor), bits 4-0 the recipient
@@ -52,6 +55,7 @@ type usbfsIoctl struct {
 	Data uintptr
 }
 
+// DeviceDesc is an open usbfs device node.
 type DeviceDesc struct {
 	// fd is the raw file descriptor for the usbfs device node, owned directly
 	// rather than through an *os.File so it is not registered with the Go
@@ -106,10 +110,10 @@ func (d *DeviceDesc) Close() error {
 
 // usbfsCapability is a USBDEVFS_CAP_* flag returned by Capabilities.
 //
-//nolint:unused // full reference set; only a subset is interpreted today
+//nolint:unused // full reference set of USBDEVFS_CAP_* flags
 type usbfsCapability uint32
 
-//nolint:unused // full reference set; only a subset is interpreted today
+//nolint:unused // full reference set of USBDEVFS_CAP_* flags
 const (
 	usbfsCapabilityZeroPacket          usbfsCapability = 0x01
 	usbfsCapabilityBulkContinuation    usbfsCapability = 0x02
@@ -118,6 +122,8 @@ const (
 	usbfsCapabilityReapAfterDisconnect usbfsCapability = 0x10
 )
 
+// Capabilities returns the USBDEVFS_CAP_* bits the kernel supports for the
+// device.
 func (d *DeviceDesc) Capabilities(ctx context.Context) (uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -130,6 +136,7 @@ func (d *DeviceDesc) Capabilities(ctx context.Context) (uint32, error) {
 	return caps, nil
 }
 
+// Speed returns the device's negotiated speed.
 func (d *DeviceDesc) Speed(ctx context.Context) (USBFSSpeed, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -148,6 +155,8 @@ type getDriverS struct {
 	Driver    [maxDriverNameLength + 1]byte
 }
 
+// Driver returns the name of the kernel driver bound to interface ifno, or ""
+// if none is.
 func (d *DeviceDesc) Driver(ifno int) (string, error) {
 	drv := getDriverS{
 		Interface: uint32(ifno),
@@ -173,7 +182,7 @@ const (
 
 // The standard USB device request codes (bRequest).
 //
-//nolint:unused // full reference set; only a subset is issued today
+//nolint:unused // full reference set of standard requests
 const (
 	usbReqGetStatus        = 0x00
 	usbReqClearFeature     = 0x01
@@ -242,6 +251,8 @@ func (d *DeviceDesc) ControlTransfer(ctx context.Context, requestType, request b
 	return r, nil
 }
 
+// ActiveConfig returns the device's current bConfigurationValue, read with a
+// GET_CONFIGURATION request.
 func (d *DeviceDesc) ActiveConfig(ctx context.Context) (int, error) {
 	var activeConfig [1]byte
 	_, err := d.ControlTransfer(ctx, usbReqTypeEndpointIn, usbReqGetConfiguration, 0, 0, activeConfig[:])
@@ -264,6 +275,7 @@ func (d *DeviceDesc) ClaimInterface(ctx context.Context, ifaceNum int) error {
 	return nil
 }
 
+// ReleaseInterface releases an interface claimed with ClaimInterface.
 func (d *DeviceDesc) ReleaseInterface(ctx context.Context, ifaceNum int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -282,7 +294,7 @@ type usbfsSetInterface struct {
 	AltSetting uint32
 }
 
-// SetInterface sets the alternate setting for an interface.
+// SetInterfaceAlt sets the alternate setting for an interface.
 func (d *DeviceDesc) SetInterfaceAlt(iface, altsetting int) error {
 	setinf := usbfsSetInterface{
 		Iface:      uint32(iface),
@@ -315,6 +327,9 @@ type usbfsDisconnectClaim struct {
 	Driver [maxDriverNameLength + 1]byte
 }
 
+// DetachKernelDriverAndClaimInterface detaches any bound driver other than
+// usbfs and claims the interface in one ioctl, falling back to detachThenClaim
+// on kernels before 3.12.
 func (d *DeviceDesc) DetachKernelDriverAndClaimInterface(ctx context.Context, ifaceNum int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -346,7 +361,7 @@ func (d *DeviceDesc) detachThenClaim(ctx context.Context, ifaceNum int) error {
 	}
 	switch driver {
 	case "":
-	case "usbfs": // another usbfs handle owns it, as EXCEPT_DRIVER reports
+	case "usbfs": // usbfs already holds it; EXCEPT_DRIVER reports EBUSY here too
 		return fmt.Errorf("usb: failed to detach and claim interface %d: %w", ifaceNum, Errno(unix.EBUSY))
 	default:
 		// ENODATA means the driver unbound on its own meanwhile.
@@ -357,6 +372,8 @@ func (d *DeviceDesc) detachThenClaim(ctx context.Context, ifaceNum int) error {
 	return d.ClaimInterface(ctx, ifaceNum)
 }
 
+// AttachKernelDriver asks the kernel to bind a matching driver to the
+// interface (USBDEVFS_CONNECT), the inverse of DetachKernelDriver.
 func (d *DeviceDesc) AttachKernelDriver(ctx context.Context, ifaceNum int) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -381,6 +398,7 @@ type usbfsBulkTransfer struct {
 	Data      uintptr
 }
 
+// Direction is the transfer direction bit of an endpoint address.
 type Direction int
 
 const (
@@ -431,8 +449,9 @@ func (d *DeviceDesc) ClearHalt(ctx context.Context, endpoint int) error {
 	return nil
 }
 
-// ResetEndpoint resets an endpoint's data toggle and clears any halt without
-// issuing a request to the device.
+// ResetEndpoint resets the host-side state of an endpoint, such as its data
+// toggle, without issuing a request to the device. It does not clear a
+// device-side halt; use ClearHalt for that.
 func (d *DeviceDesc) ResetEndpoint(ctx context.Context, endpoint int) error {
 	if err := ctx.Err(); err != nil {
 		return err

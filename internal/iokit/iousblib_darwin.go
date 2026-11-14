@@ -115,7 +115,7 @@ const (
 )
 
 // controlTimeoutMs bounds a Control call through the request's no-data and
-// completion timeouts. Register operations complete in microseconds, so this
+// completion timeouts. A standard request completes in milliseconds, so this
 // only guards against a wedged device.
 const controlTimeoutMs = 1000
 
@@ -129,9 +129,10 @@ const maxControlLength = 0xFFFF
 var (
 	uuidCFPlugInInterface     = [16]byte{0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4, 0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F}
 	uuidIOUSBDeviceUserClient = [16]byte{0x9D, 0xC7, 0xB7, 0x80, 0x9E, 0xC0, 0x11, 0xD4, 0xA5, 0x4F, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61}
-	// kIOUSBDeviceInterfaceID500, macOS 10.7.3 and later. Requested instead of the
-	// base interface so the vtable includes DeviceRequestAsyncTO. COM only
-	// appends, so the base method indices are unchanged.
+	// kIOUSBDeviceInterfaceID500, macOS 10.7.3 and later. Requested instead of
+	// the base interface for DeviceRequestAsyncTO, USBDeviceAbortPipeZero (182),
+	// and USBDeviceReEnumerate (187). COM only appends, so the base method
+	// indices are unchanged.
 	uuidIOUSBDeviceInterface   = [16]byte{0xA3, 0x3C, 0xF0, 0x47, 0x4B, 0x5B, 0x48, 0xE2, 0xB5, 0x7D, 0x02, 0x07, 0xFC, 0xEA, 0xE1, 0x3B}
 	uuidIOUSBInterfaceUserClnt = [16]byte{0x2D, 0x97, 0x86, 0xC6, 0x9E, 0xF3, 0x11, 0xD4, 0xAD, 0x51, 0x00, 0x0A, 0x27, 0x05, 0x28, 0x61}
 	// kIOUSBInterfaceInterfaceID650, macOS 10.9 and later. A strict superset of
@@ -488,12 +489,13 @@ func (d *Device) SetConfiguration(cfg uint8) error {
 	return nil
 }
 
-// ReEnumerate makes the system re-enumerate the device, as if unplugged and
-// plugged back in, which invalidates this Device and its interfaces. With
-// ReEnumerateCapture or ReEnumerateRelease the device need not be open, but
-// the process must run as root or hold the com.apple.vm.device-access
-// entitlement (see CaptureAllowed); without either, IOKit reports success
-// and does nothing.
+// ReEnumerate calls USBDeviceReEnumerate. With no capture option the device
+// re-enumerates as if unplugged and plugged back in, invalidating this Device
+// and its interfaces. ReEnumerateCapture terminates the device's drivers but
+// keeps the device object (same EntryID); ReEnumerateRelease re-enumerates it
+// with its drivers. Capture and release need not have the device open, but the
+// process must run as root or hold the com.apple.vm.device-access entitlement
+// (see CaptureAllowed); without either, IOKit reports success and does nothing.
 func (d *Device) ReEnumerate(options uint32) error {
 	if options&(ReEnumerateCapture|ReEnumerateRelease) != 0 && os.Geteuid() != 0 {
 		// An entitled process must have the device authorized first.

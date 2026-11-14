@@ -6,7 +6,7 @@ import (
 	"samuelks.com/usb/internal/iokit"
 )
 
-// enumerateDevices walks the IOUSB registry plane and builds the device tree.
+// enumerateDevices reads the device tree from the IORegistry.
 func enumerateDevices(_ context.Context) ([]*Device, error) {
 	roots, err := iokit.Enumerate()
 	if err != nil {

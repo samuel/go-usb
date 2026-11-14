@@ -81,8 +81,8 @@ func (t *baseTransfer) waitDone(ctx context.Context) error {
 		t.mu.Lock()
 		status, err := t.status, t.err
 		t.mu.Unlock()
-		// Prefer the context error unless the transfer completed normally
-		// before the cancellation took effect.
+		// Return the context error only if the cancel took effect; a transfer
+		// that finished first, successfully or not, reports its own result.
 		if status == TransferCancelled {
 			return ctx.Err()
 		}
@@ -165,8 +165,8 @@ func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, flags uint32, numb
 }
 
 // getURB returns a zeroed URB from the per-handle pool, allocating only when the
-// pool is empty. It is paired with putURB, which is called from complete once the
-// kernel has reaped the URB and no longer references it.
+// pool is empty. It is paired with putURB, called from complete once the kernel
+// has reaped the URB, or right away when the submit fails.
 func (h *DeviceHandle) getURB() *usbfs.URB {
 	if v := h.urbPool.Get(); v != nil {
 		u := v.(*usbfs.URB)
@@ -269,8 +269,8 @@ func (h *DeviceHandle) urbResult(urbStatus int32) (TransferStatus, error) {
 	return status, statusError(status, closing, cause)
 }
 
-// complete records the result and closes Done. It is idempotent: a natural reap
-// can race a Close or disconnect drain, and only the first call wins.
+// complete records the result, returns the URB to the pool, and closes Done.
+// Cancel checks completed under t.mu, so it never discards a recycled URB.
 func (t *Transfer) complete(u *usbfs.URB) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

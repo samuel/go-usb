@@ -107,8 +107,9 @@ func (h *DeviceHandle) submitAsync(endpoint int, dir Direction, buf []byte, opts
 	return t, nil
 }
 
-// complete records the result and closes Done. It is idempotent: a natural
-// completion can race a Close-time abort, and only the first call wins.
+// complete records the result and closes Done. It is idempotent: a late IOKit
+// completion can race teardown's force-completion (failOnClose), and only the
+// first call wins.
 func (t *Transfer) complete(result uint32, n int) {
 	t.mu.Lock()
 	if t.completed {

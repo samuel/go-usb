@@ -104,8 +104,8 @@ func registerCompletion(fn func(result uint32, n int)) CompletionID {
 	return id
 }
 
-// unregisterCompletion removes a pending completion, for when a submit fails
-// before the kernel can call back.
+// unregisterCompletion removes a pending completion that will never be
+// delivered: its submit failed, or its transfer was force-completed (Forget).
 func unregisterCompletion(id CompletionID) {
 	asyncMu.Lock()
 	delete(asyncPending, id)
@@ -114,7 +114,8 @@ func unregisterCompletion(id CompletionID) {
 
 // runLoop owns a CFRunLoop on a dedicated, OS-thread-locked goroutine. The
 // device's and its interfaces' async event sources are added to it, and IOUSBLib
-// delivers completions by running the loop. There is one runLoop per Device.
+// delivers completions by running the loop. Each Device and each HotplugReader
+// owns one.
 type runLoop struct {
 	startOnce sync.Once
 

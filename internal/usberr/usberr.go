@@ -4,6 +4,7 @@ package usberr
 
 import "errors"
 
+// Sentinels re-exported by package usb, which documents each one.
 var (
 	ErrNoDevice      = errors.New("usb: no device (disconnected)")
 	ErrTimeout       = errors.New("usb: timed out")

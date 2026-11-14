@@ -137,7 +137,7 @@ func sysfsNewDevice(sysfs fs.FS, path string) (*Device, error) {
 	d.NumInterfaces, _ = coerceIntWithError[int](so.readInt64("bNumInterfaces", 10))
 	d.BusNum, _ = coerceIntWithError[int](so.readInt64("busnum", 10))
 	d.DevNum, _ = coerceIntWithError[int](so.readInt64("devnum", 10))
-	// TODO: is this always true?
+	// usbfs nodes are named /dev/bus/usb/BBB/DDD after busnum and devnum.
 	if d.BusNum > 0 && d.DevNum > 0 {
 		d.DevPath = fmt.Sprintf("/dev/bus/usb/%03d/%03d", d.BusNum, d.DevNum)
 	}

@@ -10,7 +10,7 @@ type DeviceClass byte
 
 // USB defined base class codes. https://www.usb.org/defined-class-codes
 //
-//nolint:unused // full reference set; only a subset is used today
+//nolint:unused // reference set of class codes; not all are used
 const (
 	classUseInterfaceDescriptors = 0x00
 	classAudio                   = 0x01
@@ -26,19 +26,32 @@ const (
 	classContentSecurity         = 0x0D
 	classVideo                   = 0x0E
 	classPersonalHealthcare      = 0x0F
-	// TODO
-	classVendorSpecific = 0xFF
+	classAudioVideo              = 0x10
+	classBillboard               = 0x11
+	classTypeCBridge             = 0x12
+	classI3C                     = 0x3C
+	classDiagnostic              = 0xDC
+	classWirelessController      = 0xE0
+	classMiscellaneous           = 0xEF
+	classApplicationSpecific     = 0xFE
+	classVendorSpecific          = 0xFF
 )
 
 // Device is a USB device discovered by enumeration. Fields not available on the
 // current platform are left at their zero value; see the package documentation.
 type Device struct {
-	Descriptor   *Descriptor
-	Class        DeviceClass
-	SubClass     int64
-	Protocol     int64
-	VendorID     uint16
-	ProductID    uint16
+	// Descriptor is the parsed descriptor tree, or nil if it could not be read
+	// or decoded.
+	Descriptor *Descriptor
+	// Class, SubClass, and Protocol are bDeviceClass, bDeviceSubClass, and
+	// bDeviceProtocol.
+	Class     DeviceClass
+	SubClass  int64
+	Protocol  int64
+	VendorID  uint16
+	ProductID uint16
+	// Manufacturer, Product, and Serial are the device's own strings, or "" if
+	// it has none.
 	Manufacturer string
 	Product      string
 	Serial       string
@@ -54,11 +67,14 @@ type Device struct {
 	MaxPowerMilliAmps int
 	// Wakeup is "enabled" or "disabled", or "" when the device does not support
 	// remote wakeup. It is always "" on macOS.
-	Wakeup        string
-	NumPorts      int
+	Wakeup string
+	// NumPorts is the number of downstream ports of a hub, or 0.
+	NumPorts int
+	// NumInterfaces is the number of interfaces in the active configuration.
 	NumInterfaces int
-	BusNum        int
-	DevNum        int
+	// BusNum is the bus number and DevNum the device's address on that bus.
+	BusNum int
+	DevNum int
 	// Port is the port number on the parent hub the device is attached to; 1 for
 	// root hubs.
 	Port int
@@ -68,8 +84,10 @@ type Device struct {
 	// DevPath identifies the device to Open.
 	DevPath string
 
+	// Interfaces holds the interfaces of the active configuration.
 	Interfaces []*Interface
-	Children   []*Device
+	// Children holds the devices attached to this one's downstream ports.
+	Children []*Device
 }
 
 // InterfaceClass is a USB interface class code (bInterfaceClass).

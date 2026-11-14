@@ -80,8 +80,11 @@ func (d *Device) Open(opts ...OpenOption) (*DeviceHandle, error) {
 // configuration operations are performed. It is safe for concurrent use:
 // control-plane operations are serialized, while transfers may run concurrently,
 // for example simultaneous IN and OUT on different endpoints. Every transfer,
-// synchronous ones included, runs on the URB engine, so each honors ctx
-// cancellation and is completed by Close.
+// synchronous or not, honors ctx cancellation and is ended by Close.
+//
+// An endpoint argument may be the endpoint number or its full
+// bEndpointAddress; an address whose direction bit disagrees with dir is an
+// error.
 type DeviceHandle struct {
 	dev        *Device
 	desc       usbDevice
@@ -96,16 +99,16 @@ type DeviceHandle struct {
 	// ErrHandleClosed. Completions read it without taking mu, which Close holds.
 	closing atomic.Bool
 
-	// fdMu counts the device fd's users that run outside mu (Cancel, stream
-	// and DMA buffer setup). Each holds a read lock across its ioctl; Close
+	// fdMu guards the device fd for the users that run outside mu (Cancel,
+	// stream and DMA buffer setup). Each holds a read lock across its ioctl; Close
 	// takes the write lock before closing the fd, so no ioctl can reach a
 	// closed, possibly reused, fd number. Lock order: fdMu before a transfer's
 	// mutex.
 	fdMu     sync.RWMutex
 	fdClosed bool
 
-	// amu guards the async transfer state. It is distinct from mu so the
-	// completion callback never contends with Close.
+	// amu guards the async transfer state. It is distinct from mu, which Close
+	// holds throughout, so a completion never waits on Close.
 	amu          sync.Mutex
 	transfers    map[uintptr]completer // in-flight transfers, keyed by URB id
 	nextID       uintptr
@@ -122,9 +125,10 @@ func (h *DeviceHandle) Device() *Device {
 	return h.dev
 }
 
-// ClaimInterface claims an interface so its endpoints can be used. With
-// WithAutoDetachKernelDriver any bound kernel driver is detached first and
-// reattached on Close.
+// ClaimInterface claims an interface so its endpoints can be used. It fails
+// with ErrBusy when a kernel driver is bound to the interface, unless the
+// handle was opened with WithAutoDetachKernelDriver, which detaches the driver
+// first and reattaches it on Close.
 func (h *DeviceHandle) ClaimInterface(ctx context.Context, ifaceNum int) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -185,7 +189,8 @@ func (h *DeviceHandle) detachAndClaim(ctx context.Context, ifaceNum int) error {
 	return nil
 }
 
-// AttachKernelDriver reattaches the kernel driver to an interface.
+// AttachKernelDriver asks the kernel to bind a matching driver to an interface
+// (USBDEVFS_CONNECT), reversing DetachKernelDriver.
 func (h *DeviceHandle) AttachKernelDriver(ctx context.Context, ifaceNum int) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -359,10 +364,10 @@ func (h *DeviceHandle) Speed(ctx context.Context) (Speed, error) {
 }
 
 // ControlTransfer performs a synchronous control transfer on endpoint zero and
-// returns the number of bytes transferred. It runs on the URB engine, so it
-// ends early when ctx is cancelled or its deadline passes, returning
-// ctx.Err() once the kernel is done with data, and when the handle is closed.
-// Without a deadline it otherwise blocks until the transfer completes.
+// returns the number of bytes transferred. Cancelling ctx, or its deadline
+// passing, ends the transfer with ctx.Err() once the kernel is done with data;
+// Close ends it with ErrHandleClosed. With neither it blocks until the transfer
+// completes.
 func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request byte, value, index uint16, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -393,16 +398,16 @@ func (h *DeviceHandle) ControlTransfer(ctx context.Context, requestType, request
 }
 
 // BulkTransfer performs a synchronous bulk transfer on the given endpoint and
-// returns the number of bytes transferred. It runs on the URB engine, so it
-// ends early when ctx is cancelled or its deadline passes, returning ctx.Err()
-// once the kernel is done with data, and when the handle is closed. Without a
-// deadline it otherwise blocks until the transfer completes.
+// returns the number of bytes transferred. Cancelling ctx, or its deadline
+// passing, ends the transfer with ctx.Err() once the kernel is done with data;
+// Close ends it with ErrHandleClosed. With neither it blocks until the transfer
+// completes.
 func (h *DeviceHandle) BulkTransfer(ctx context.Context, endpoint int, dir Direction, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	// A bulk URB on an interrupt endpoint is submitted by the kernel as an
-	// interrupt URB, so this serves InterruptTransfer too, as USBDEVFS_BULK did.
+	// interrupt URB, so this serves InterruptTransfer too.
 	t, err := h.submit(usbfs.URBTypeBulk, endpoint, dir, 0, data, nil)
 	if err != nil {
 		return 0, err

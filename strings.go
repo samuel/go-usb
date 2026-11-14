@@ -38,7 +38,8 @@ func (h *DeviceHandle) StringDescriptor(ctx context.Context, index uint8, langID
 }
 
 // StringDescriptorASCII reads the string descriptor at index using the device's
-// first supported language. It returns "" for index 0 (no string).
+// first supported language. It returns "" for index 0 (no string). Despite the
+// name, taken from libusb, it returns the full decoded string, not only ASCII.
 func (h *DeviceHandle) StringDescriptorASCII(ctx context.Context, index uint8) (string, error) {
 	if index == 0 {
 		return "", nil
@@ -183,8 +184,8 @@ type ContainerIDCapability struct {
 // SuperSpeedPlusCapability is the decoded payload of a SuperSpeedPlus
 // capability.
 type SuperSpeedPlusCapability struct {
-	// Attributes is the bmAttributes bitmap (bits 0-4 hold the sublink speed
-	// attribute count minus one; bits 8-12 the sublink speed ID count).
+	// Attributes is the bmAttributes bitmap: bits 0-4 hold the sublink speed
+	// attribute count minus one, bits 5-8 the sublink speed ID count minus one.
 	Attributes uint32
 	// FunctionalitySupport is the wFunctionalitySupport field.
 	FunctionalitySupport uint16

@@ -18,8 +18,9 @@ type Node struct {
 	Children     []*Node
 	ClassName    string
 	IsController bool
-	// ConfigDescriptors holds each configuration descriptor, by index, as
-	// received from the bus. It is nil for a controller or when unreadable.
+	// ConfigDescriptors holds each configuration descriptor, by index, copied
+	// from IOKit's cache (no device I/O). It is nil for a controller or when
+	// unreadable.
 	ConfigDescriptors [][]byte
 	// NumPorts is the number of downstream ports, 0 for a device that is not
 	// a hub.

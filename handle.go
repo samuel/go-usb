@@ -106,7 +106,8 @@ type OpenOption func(*openConfig)
 
 // WithAutoDetachKernelDriver makes ClaimInterface automatically detach any
 // kernel driver currently bound to the interface before claiming it. Drivers
-// detached this way are reattached on Close.
+// detached this way are reattached on Close. On macOS it captures the whole
+// device; see DeviceHandle.DetachKernelDriver.
 func WithAutoDetachKernelDriver() OpenOption {
 	return func(c *openConfig) {
 		c.autoDetach = true

@@ -19,7 +19,9 @@ const (
 	TransferCompleted
 	// TransferError means the transfer failed for an unspecified reason.
 	TransferError
-	// TransferTimedOut means the transfer's context deadline expired.
+	// TransferTimedOut means IOKit timed the transfer out; macOS control
+	// transfers set that timeout from the ctx deadline. Linux does not report
+	// it: a transfer ended by its ctx reports TransferCancelled.
 	TransferTimedOut
 	// TransferCancelled means the transfer was cancelled.
 	TransferCancelled
@@ -152,8 +154,8 @@ func submitOptions(opts []SubmitOption) submitConfig {
 // length travels in the 16-bit wLength field.
 const maxControlData = 0xFFFF
 
-// maxTransferLength is the largest buffer an asynchronous transfer accepts. The
-// kernel and IOKit carry transfer lengths as 32-bit integers.
+// maxTransferLength is the largest buffer any transfer, sync or async, accepts.
+// The kernel and IOKit carry transfer lengths as 32-bit integers.
 const maxTransferLength = math.MaxInt32
 
 // endpointAddress combines an endpoint and a transfer direction into an
@@ -174,7 +176,7 @@ func endpointAddress(endpoint int, dir Direction) (uint8, error) {
 	return uint8(endpoint) | uint8(dir), nil
 }
 
-// checkTransferLength rejects a buffer too long for an asynchronous transfer.
+// checkTransferLength rejects a buffer longer than maxTransferLength.
 func checkTransferLength(n int) error {
 	if n > maxTransferLength {
 		return fmt.Errorf("usb: transfer length %d exceeds %d", n, maxTransferLength)

@@ -36,7 +36,8 @@ type DeviceDescriptor struct {
 	Class    byte
 	Subclass byte
 	Protocol byte
-	// MaxPacketSize is the maximum packet size for endpoint zero: 8, 16, 32 or 64.
+	// MaxPacketSize is bMaxPacketSize0, the maximum packet size for endpoint
+	// zero: 8, 16, 32, or 64 bytes, or for SuperSpeed an exponent (9 means 512).
 	MaxPacketSize byte
 	VendorID      uint16
 	ProductID     uint16
@@ -61,7 +62,8 @@ type ConfigurationDescriptor struct {
 	ConfigurationIndex byte
 	// Attributes is a bitmask: bit 6 self powered, bit 5 remote wakeup.
 	Attributes byte
-	// MaxPower is the maximum power consumption in 2mA units.
+	// MaxPower is bMaxPower, the maximum power consumption in 2mA units, or 8mA
+	// units for SuperSpeed and faster devices.
 	MaxPower byte
 	// InterfaceAssociations holds the configuration's interface association
 	// descriptors.

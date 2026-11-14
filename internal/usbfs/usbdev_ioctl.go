@@ -9,8 +9,8 @@ import "unsafe"
 // A request number encodes the direction, the usbfs type 'U', the command number
 // and the size of the argument struct. Both the direction encoding and the struct
 // size vary by architecture, so the numbers are never hardcoded: each is computed
-// with Ioctlnum from unsafe.Sizeof of the actual Go argument type, which keeps it
-// correct on every GOARCH.
+// with Ioctlnum from the argument's size, taken from unsafe.Sizeof of the Go
+// mirror type where there is one, which keeps it correct on every GOARCH.
 type IoctlRequest uint32
 
 // usbfsDisconnectSignal mirrors the kernel struct usbdevfs_disconnectsignal. No

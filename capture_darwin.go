@@ -19,9 +19,10 @@ var (
 	awaitReEnumerated = iokit.AwaitReEnumerated
 )
 
-// reEnumerateTimeout bounds how long a capture waits for drivers to let go,
-// and a release for the device to come back, when ctx has no earlier
-// deadline. Tests shorten it.
+// reEnumerateTimeout bounds each wait around a capture or release (drivers
+// letting go, interfaces becoming openable, the device coming back), or less
+// when ctx's deadline is sooner. Close waits this long for a released device.
+// Tests shorten it.
 var reEnumerateTimeout = 5 * time.Second
 
 // errCaptureNotAllowed is returned when the process may not capture devices.
@@ -206,9 +207,9 @@ func (h *DeviceHandle) awaitDetached(ctx context.Context, n int) error {
 	}
 }
 
-// openInterface opens interface n of a device that has just re-enumerated,
-// retrying while its interface objects are still being published. The caller
-// holds h.mu.
+// openInterface opens interface n of a device that has just been captured,
+// retrying while its drivers terminate and the interface becomes openable. The
+// caller holds h.mu.
 func (h *DeviceHandle) openInterface(ctx context.Context, n int) (ioInterface, error) {
 	deadline := time.Now().Add(h.reEnumerateTimeout(ctx))
 	for {

@@ -97,8 +97,8 @@ func Errno(err error) error {
 //
 //	#define USBDEVFS_CONTROL _IOWR('U', 0, struct usbdevfs_ctrltransfer)
 //
-// _IOWR sets both read and write, num is 0, and size is sizeof the struct, so
-// Ioctlnum(true, true, 0, 0x18) gives 0xc0185500 on a 64-bit host.
+// _IOWR sets both read and write, num is 0, and size is sizeof the struct (0x18
+// on 64-bit), so Ioctlnum(true, true, 0, 0x18) gives 0xc0185500.
 //
 // The direction bits and shift come from the per-architecture encoding, so the
 // result is correct on every architecture. Never hand-derive these numbers.

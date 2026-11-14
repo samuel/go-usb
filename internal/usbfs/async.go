@@ -177,8 +177,8 @@ func (d *DeviceDesc) poller() {
 		}
 		if disconnected && deviceWatched {
 			// Stop watching a dead fd, which EPOLLHUP would busy-loop on. The
-			// kernel holds no URB any more, so anything still in flight was
-			// never accepted by it and is safe to fail.
+			// kernel has returned every URB it killed, so it owns none and
+			// failing what is left is safe.
 			_ = unix.EpollCtl(d.epfd, unix.EPOLL_CTL_DEL, d.fd, nil)
 			deviceWatched = false
 			d.amu.Lock()

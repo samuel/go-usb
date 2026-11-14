@@ -1,7 +1,8 @@
 // Package iokit is the macOS backend for the usb package. It uses purego to call
 // CoreFoundation and IOKit at runtime, keeping the build cgo-free.
 //
-// Enumerate walks the IOUSB registry plane and returns the device tree as plain
+// Enumerate walks the IOUSB registry plane for the device topology, and the
+// IOService plane for interfaces and ports, and returns the device tree as plain
 // Go values. Device and Interface reach IOUSBLib through its CFPlugIn interfaces
 // for device I/O, with asynchronous completions delivered on a CFRunLoop running
 // on a dedicated OS thread.
@@ -14,7 +15,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// CoreFoundation number, string and encoding constants.
+// CoreFoundation, IOKit, and Mach constants.
 const (
 	kCFNumberSInt64Type         = 4
 	kCFStringEncodingUTF8       = 0x08000100

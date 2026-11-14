@@ -22,7 +22,7 @@ func parseUevent(buf []byte) map[string]string {
 		}
 		before, after, ok := bytes.Cut(tok, []byte{'='})
 		if !ok {
-			continue // the header, or an empty token
+			continue // the ACTION@DEVPATH header
 		}
 		m[string(before)] = string(after)
 	}
@@ -140,7 +140,8 @@ func (r *UeventReader) recvError(err error) {
 	}
 }
 
-// Stop wakes the reader, waits for it to exit, and closes the sockets.
+// Stop wakes the reader, waits for it to exit, and closes the netlink socket,
+// epoll instance, and eventfd.
 func (r *UeventReader) Stop() error {
 	var err error
 	r.stopOnce.Do(func() {

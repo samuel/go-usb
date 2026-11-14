@@ -1,6 +1,6 @@
 # go-usb
 
-A pure-Go USB library — **no cgo, no libusb dependency**. It provides the
+A pure-Go USB library (**no cgo, no libusb dependency**). It provides the
 capability set of [libusb](https://libusb.info/): device enumeration,
 descriptors, synchronous and asynchronous transfers, isochronous transfers, USB 3
 bulk streams, hotplug, and device management, on **Linux** and **macOS** with the
@@ -9,10 +9,7 @@ on macOS it uses IOKit, called at runtime through
 [purego](https://github.com/ebitengine/purego), so the build stays cgo-free on
 both.
 
-The macOS exceptions: `ClaimPort`, `ReleasePort`, `DropPrivileges`, and the
-DMA-buffer methods have no IOKit equivalent and return `ErrUnsupported`;
-detaching kernel drivers captures the whole device and needs root; and bulk
-streams have not been validated on hardware (see Requirements).
+A few features differ on macOS; see [macOS notes](#macos).
 
 Beyond the transfers it offers lsusb-style enumeration and naming (endpoints,
 associated device nodes, power/wakeup, qualified `usb.ids` class names, with a udev
@@ -24,7 +21,7 @@ buffers (Linux), and typed errors shared by both platforms.
 | libusb capability | go-usb |
 | --- | --- |
 | Context init / teardown | `NewContext`, `Context.Close` |
-| Enumerate devices | `Context.EnumerateDevices` (sysfs) |
+| Enumerate devices | `Context.EnumerateDevices` (sysfs on Linux, IOKit registry on macOS) |
 | Open device | `Context.OpenDeviceWithVIDPID`, `(*Device).Open` |
 | Device/config/interface/endpoint descriptors | parsed `Device.Descriptor` tree; `ConfigDescriptor`, `ActiveConfigDescriptor` |
 | String descriptors | `StringDescriptor(ASCII)`, `Manufacturer/Product/SerialNumberString` |
@@ -43,64 +40,62 @@ buffers (Linux), and typed errors shared by both platforms.
 | Hub port claim/release, connect/port info | `ClaimPort`, `ReleasePort`, `ConnectInfo`, `HubPortInfo` |
 | Drop privileges | `DropPrivileges` |
 | Speed / capabilities | `Speed`, `Capabilities` |
-| Hotplug notification | `Context.HotplugEvents` (netlink; no libudev) |
+| Hotplug notification | `Context.HotplugEvents` (netlink uevents on Linux, no libudev; IOKit notifications on macOS) |
 | Zero-copy DMA buffers (`libusb_dev_mem_alloc`) | `AllocDMABuffer`, `FreeDMABuffer` |
 | Bus / port / parent topology | `Device.BusNum`/`DevNum`/`Port`/`Children`, `cmd/lsusb -t` |
 | Vendor/product/class names | `usbids` package: `LoadIDs` (`usb.ids`) + `LoadHWDB` (udev hwdb fallback), `(*IDs).ClassName`; `(*Device).Name(sources...)` |
-| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; bulk streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver detach captures the whole device (root); `ClaimPort`/`ReleasePort`, `DropPrivileges`, and DMA-buffer methods return `ErrUnsupported` |
+| macOS backend | ◑ same API as Linux, with the exceptions in [macOS notes](#macos) |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
 | Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
 
 ## Requirements
 
-- Go 1.26+ (the `go.mod` minimum; the code uses `os.OpenRoot` and `fs.ReadLink`).
-- The build is cgo-free on every supported OS (`CGO_ENABLED=0` works). The
-  OS-specific backends are isolated behind a build-tag/filename boundary, so
-  building for an unsupported OS fails cleanly with "build constraints exclude all
-  Go files" rather than cryptic errors.
-- **Linux** (full support): a host with sysfs mounted at `/sys`. The kernel I/O
-  backend (`internal/usbfs`) is guarded by `//go:build linux` and is portable
-  across Linux architectures (32/64-bit, little- and big-endian) — descriptor
-  decoding is little-endian regardless of host byte order, and the usbfs ioctl
-  request numbers are computed per GOARCH (struct sizes vary by word size, and the
-  PowerPC/MIPS/SPARC family uses a different ioctl encoding than x86/arm) and
-  machine-verified against golden values from the kernel headers.
-  Opening a device for I/O requires access to its `/dev/bus/usb/BBB/DDD` node —
-  run as root, or install a udev rule granting your user read/write on the device.
-- **macOS** (enumeration + open + synchronous transfers): IOKit is called at
-  runtime via [purego](https://github.com/ebitengine/purego). Enumeration needs no
-  special permissions. Device I/O uses IOUSBLib's CFPlugIn interfaces; opening a
-  device for control transfers usually works, but **claiming an interface** (for
-  bulk/interrupt) requires that interface not be owned exclusively by a macOS
-  kernel driver, otherwise it fails with `usb.ErrAccess` (`KernelDriver` reports
-  the owner). A device another client already holds open, such as a hub, opens
-  shared, as with libusb: control transfers and queries work, but
-  `SetConfiguration` and `Reset` fail with `usb.ErrAccess`. Transfers,
-  synchronous and asynchronous, complete on a dedicated CFRunLoop thread and
-  honor `ctx` cancellation and deadlines; IOUSBLib calls are serialized, but no
-  transfer holds the handle while it waits, so IN and OUT run concurrently. **Isochronous
-  transfers** (`SubmitIso`, via `IOUSBInterfaceInterface650`, macOS 10.9+) are
-  verified on a webcam microphone captured with `DetachKernelDriver`. **Bulk
-  streams** (`AllocStreams`/`SubmitBulkStream`) are implemented but unverified:
-  they need a UAS device, and macOS never captures mass-storage interfaces, so
-  no UAS interface can be claimed. **Hotplug** (`HotplugEvents`) works via IOKit matching
-  notifications (future-only, like Linux). The handle has every Linux method, so
-  code compiles on both: `Speed`, `ConnectInfo`, `KernelDriver`, `HubPortInfo`
-  (from the registry's port entries), and `Capabilities` (only
-  `CapNoPacketSizeLim`) work, and `ClaimPort`/`ReleasePort`, `DropPrivileges`,
-  and the DMA-buffer methods, which have no IOKit equivalent, return an error
-  wrapping `usb.ErrUnsupported`. **Kernel drivers** are detached per device, not per
-  interface: `DetachKernelDriver` (and `WithAutoDetachKernelDriver`) *captures*
-  the device, terminating the drivers of the device and all its interfaces
-  except mass-storage ones, and `AttachKernelDriver`, `Close`, or the process
-  exiting returns it, after which the device re-enumerates. Capturing needs root
-  or the `com.apple.vm.device-access` entitlement; without either it fails with
-  `usb.ErrAccess` (IOKit itself would report success and do nothing). The
-  entitlement path is untested. `Close`, `ReleaseInterface`,
-  and `Reset` abort and complete the affected in-flight async transfers before
-  returning, and `SetConfiguration` refuses while any interface is claimed (as
-  on Linux).
+- Go 1.26+ (the `go.mod` minimum).
+- No cgo on any supported OS (`CGO_ENABLED=0` works). Building for an
+  unsupported OS fails with "build constraints exclude all Go files".
+- **Linux:** sysfs mounted at `/sys`. Works on every Linux architecture Go
+  supports (32- and 64-bit, little- and big-endian). Opening a device for I/O
+  needs read/write access to its `/dev/bus/usb/BBB/DDD` node: run as root, or
+  install a udev rule for your user.
+- **macOS:** IOKit is called at runtime through
+  [purego](https://github.com/ebitengine/purego). Enumeration and opening a
+  device need no special permissions; detaching kernel drivers needs root (see
+  below).
+
+### macOS
+
+The handle has every Linux method, so the same code compiles on both. The
+differences:
+
+- **Unsupported methods.** `ClaimPort`, `ReleasePort`, `DropPrivileges`,
+  `AllocDMABuffer`, and `FreeDMABuffer` have no IOKit equivalent and return an
+  error wrapping `usb.ErrUnsupported`. `Capabilities` reports only
+  `CapNoPacketSizeLim`.
+- **Interfaces owned by a kernel driver.** Claiming an interface that a macOS
+  driver holds exclusively fails with `usb.ErrAccess`; `KernelDriver` reports
+  the owner. Device-level control transfers still work.
+- **Shared opens.** A device another client already holds open, such as a hub,
+  opens shared, as with libusb: control transfers and queries work, but
+  `SetConfiguration` and `Reset` fail with `usb.ErrAccess`.
+- **Kernel-driver detach captures the whole device.** `DetachKernelDriver` (and
+  `WithAutoDetachKernelDriver`) terminates the drivers of the device and all its
+  interfaces except mass-storage ones. `AttachKernelDriver`, `Close`, or the
+  process exiting releases it, and the device re-enumerates. Capturing needs
+  root or the `com.apple.vm.device-access` entitlement; without either it fails
+  with `usb.ErrAccess` (IOKit itself would report success and do nothing). The
+  entitlement path is untested.
+- **Isochronous transfers** use `IOUSBInterfaceInterface650` (macOS 10.9+) and
+  are verified on a webcam microphone captured with `DetachKernelDriver`.
+- **Bulk streams** are implemented but unverified on hardware: they need a UAS
+  device, and macOS never captures mass-storage interfaces, so no UAS interface
+  can be claimed.
+- **Concurrency and teardown** match Linux. Transfers complete on a dedicated
+  CFRunLoop thread and honor `ctx` cancellation and deadlines; IOUSBLib calls
+  are serialized, but no transfer holds the handle while it waits, so IN and OUT
+  run concurrently. `Close`, `ReleaseInterface`, and `Reset` complete the
+  affected in-flight transfers before returning, and `SetConfiguration` refuses
+  while any interface is claimed.
 
 ## Install
 
@@ -123,10 +118,18 @@ if err != nil {
 }
 ids, _ := usbids.LoadIDs()   // optional usb.ids name database; nil is fine
 hwdb, _ := usbids.LoadHWDB() // optional udev hwdb fallback; nil is fine
-for _, d := range devices {
-    fmt.Printf("%03d/%03d %04x:%04x %s\n", d.BusNum, d.DevNum, d.VendorID, d.ProductID, d.Name(ids, hwdb))
+var walk func([]*usb.Device)
+walk = func(devs []*usb.Device) {
+    for _, d := range devs {
+        fmt.Printf("%03d/%03d %04x:%04x %s\n", d.BusNum, d.DevNum, d.VendorID, d.ProductID, d.Name(ids, hwdb))
+        walk(d.Children)
+    }
 }
+walk(devices)
 ```
+
+`EnumerateDevices` returns a tree: the top level holds the root hubs, and each
+device's `Children` holds the devices attached to it.
 
 Each enumerated `*Device` carries its sysfs metadata — parsed `Descriptor` tree,
 power/`Wakeup`, `MaxPowerMilliAmps`, and per-`Interface` `Endpoints`, bound
@@ -136,11 +139,12 @@ the descriptor tree comes from the registry's device-descriptor properties plus
 the configuration descriptors IOKit caches (no I/O to the device), `Driver` is
 the client holding the interface open (a driver, or `pid N, name` for a user
 process), and `DevNodes` are BSD names (`disk4`, `en8`) and serial devices
-(`cu.usbmodem1101`). `Name` resolves a "vendor product" display name the way usbutils
-does: the vendor and the product are each taken from the first `NameSource`
-that knows them (both `*usbids.IDs` and `*usbids.HWDB` implement it), each
-falling back to the device's own manufacturer or product string. `cmd/lsusb -v`
-renders the full tree.
+(`cu.usbmodem1101`). `cmd/lsusb -v` renders the full tree.
+
+`Name` builds a "vendor product" display name the way usbutils does. The vendor
+and the product are each taken from the first `NameSource` that knows them (both
+`*usbids.IDs` and `*usbids.HWDB` implement it), and each falls back to the
+device's own manufacturer or product string.
 
 On Linux, enumeration is best-effort per device: a device or interface that
 cannot be read (for example one unplugged mid-walk) is logged with `slog` and
@@ -156,9 +160,10 @@ h, err := usbCtx.OpenDeviceWithVIDPID(ctx, 0x1234, 0x5678)
 if err != nil {
     log.Fatal(err) // e.g. usb.ErrDeviceNotFound
 }
-defer h.Close() // releases claimed interfaces and reattaches kernel drivers
+defer h.Close() // releases claimed interfaces and reattaches detached kernel drivers
 
-// Claim interface 0, detaching any bound kernel driver first.
+// Claim interface 0. This fails if a kernel driver is bound to it; see
+// WithAutoDetachKernelDriver below.
 if err := h.ClaimInterface(ctx, 0); err != nil {
     log.Fatal(err)
 }
@@ -179,10 +184,19 @@ fmt.Printf("read %d bytes: %x\n", n, buf[:n])
 Interrupt transfers use the same signature (`h.InterruptTransfer`). The endpoint
 may be given as its number (`1`) or its full address (`0x81`); a full address
 whose direction bit disagrees with the direction argument is an error. Control
-transfers carry at most 65535 data bytes (`wLength`), and asynchronous transfers
-at most `math.MaxInt32`. After a stall, recover an endpoint with
-`h.ClearHalt(ctx, endpoint)`, which clears the halt on both the host and the
-device, or `h.ResetEndpoint(ctx, endpoint)`.
+transfers carry at most 65535 data bytes (`wLength`), and bulk, interrupt, and
+isochronous transfers at most `math.MaxInt32`. After a stall, recover an
+endpoint with `h.ClearHalt(ctx, endpoint)`, which clears the halt on both the
+host and the device, or `h.ResetEndpoint(ctx, endpoint)`.
+
+Use `WithAutoDetachKernelDriver()` to have `ClaimInterface` detach a bound kernel
+driver automatically (and `Close` reattach it). `Close` reattaches only a driver
+that was actually bound, so an interface you left unbound stays unbound. On
+macOS this captures the whole device, as `DetachKernelDriver` does there:
+
+```go
+h, err := dev.Open(usb.WithAutoDetachKernelDriver())
+```
 
 ### Errors
 
@@ -195,7 +209,8 @@ Failures match the same sentinels with `errors.Is` on every platform:
 | `ErrBusy` | the resource is in use, e.g. an interface claimed elsewhere |
 | `ErrAccess` | permission denied, or (macOS) the device or interface is held exclusively |
 | `ErrTransferStall` | the endpoint stalled |
-| `ErrTransferOverflow` | the device sent more than the buffer holds |
+| `ErrTransferOverflow` | an IN transfer received more data than the buffer holds |
+| `ErrShortTransfer` | an IN transfer submitted with `WithShortNotOK` received less than the buffer size |
 | `ErrHandleClosed` | the handle was closed, including transfers that `Close` ended |
 | `context.Canceled` / `DeadlineExceeded` | the transfer's `ctx` ended it |
 
@@ -215,19 +230,25 @@ t, err := h.SubmitBulk(0x81, usb.DirectionIn, buf)
 if err != nil {
     log.Fatal(err)
 }
+```
 
-// Block until done; cancelling ctx aborts the in-flight transfer.
+Then do one of the following:
+
+```go
+// Block until done. Cancelling ctx aborts the transfer.
 n, err := t.Wait(ctx)
 
-// ...or fire-and-forget and poll later:
+// Or check without blocking.
 select {
 case <-t.Done():
     n, err := t.Result()
-    _ = n; _ = err
+    fmt.Println(n, err)
 default:
+    // still in flight
 }
 
-t.Cancel() // request cancellation; completion still arrives via Done()
+// Or cancel it. The completion still arrives through Done.
+t.Cancel()
 ```
 
 By default a short IN transfer succeeds with fewer bytes. Pass
@@ -270,15 +291,6 @@ defer h.FreeStreams([]int{0x81, 0x02})
 
 t, _ := h.SubmitBulkStream(0x81, usb.DirectionIn, 1 /* stream id */, buf)
 _, _ = t.Wait(ctx)
-```
-
-Use `WithAutoDetachKernelDriver()` to have `ClaimInterface` detach a bound kernel
-driver automatically (and `Close` reattach it). `Close` reattaches only a driver
-that was actually bound, so an interface you left unbound stays unbound. On
-macOS this captures the whole device, as `DetachKernelDriver` does there:
-
-```go
-h, err := dev.Open(usb.WithAutoDetachKernelDriver())
 ```
 
 ### Buffer reuse and zero-copy
@@ -337,16 +349,14 @@ hpi, _ := h.HubPortInfo(ctx)        // hpi.Ports[i] = devnum on port i+1
 
 ci, _ := h.ConnectInfo(ctx)         // ci.DevNum, ci.LowSpeed
 
-// Sandbox a descriptor: irreversibly restrict the handle to interface 0 only.
+// Restrict this handle to interface 0 (irreversible).
 h.DropPrivileges(ctx, 1<<0)
 ```
 
 `Capabilities` returns a mask of the `Cap*` constants (the usbfs
-`USBDEVFS_CAP_*` bits). Of the methods above, `SetConfiguration`,
-`ActiveConfiguration`, `Reset`, `ConnectInfo`, `HubPortInfo`, and the
-kernel-driver methods work on macOS, the last capturing the whole device;
-`ClaimPort`, `DropPrivileges`, and the DMA-buffer methods return
-`ErrUnsupported` there.
+`USBDEVFS_CAP_*` bits). On macOS, `ClaimPort`, `ReleasePort`, and
+`DropPrivileges` return `ErrUnsupported`, and the kernel-driver methods capture
+the whole device; see [macOS notes](#macos).
 
 `Reset` re-enumerates the device: if its descriptors are unchanged the handle
 stays usable, otherwise the reset fails (the device looks disconnected) and you
@@ -387,7 +397,8 @@ replayed. Filter in your own loop:
 ```go
 ch, err := usbCtx.HotplugEvents()
 if errors.Is(err, usb.ErrHotplugUnsupported) {
-    // needs CAP_NET_ADMIN; fall back to periodic EnumerateDevices
+    // Needs CAP_NET_ADMIN. Fall back to calling EnumerateDevices periodically.
+    return
 } else if err != nil {
     log.Fatal(err)
 }
@@ -457,11 +468,14 @@ go run ./cmd/lsusb -vid 0x0557 -pid 0x7000
 
 ## Testing
 
-Unit tests run without hardware. The public package exercises device-open and
-transfer logic through an injectable seam (`openDevice`) with a fake device, on
-Linux a fake usbfs device and on macOS a fake IOKit device and interfaces; the
-low-level `usbfs` layer swaps its `ioctl` seam for a fake to verify every method's
-request-building, and enumeration is tested against on-disk/in-memory sysfs trees:
+Unit tests run without hardware:
+
+- The public package swaps its `openDevice` seam for a fake device (a fake usbfs
+  device on Linux, fake IOKit device and interfaces on macOS) to test handle and
+  transfer logic.
+- The low-level `usbfs` package swaps its `ioctl` seam for a fake that checks
+  every method's request-building.
+- Enumeration is tested against in-memory and on-disk sysfs trees.
 
 ```bash
 go test ./...
@@ -505,7 +519,7 @@ qemu-test test -module xhci_pci -module usbhid \
     -- -tags usbhw -v ./internal/qemutest
 
 # Bulk IN+OUT round trip, sync and async (mass storage; needs a backing drive)
-dd if=/dev/zero of=/tmp/disk.img bs=1m count=16
+dd if=/dev/zero of=/tmp/disk.img bs=1048576 count=16
 qemu-test test -module xhci_pci -qemu.device qemu-xhci,id=xhci \
     -qemu.arg "-drive if=none,id=d0,file=/tmp/disk.img,format=raw" \
     -qemu.device usb-storage,bus=xhci.0,drive=d0 \

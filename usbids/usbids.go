@@ -1,3 +1,7 @@
+// Package usbids resolves USB vendor, product, and class names from the
+// usb.ids database and, for vendor and product names, from udev's compiled
+// hwdb as a fallback. It does not depend on package usb; *IDs and *HWDB
+// satisfy usb.NameSource.
 package usbids
 
 import (
@@ -22,8 +26,8 @@ var idsSearchPaths = []string{
 }
 
 // IDs is a parsed usb.ids database mapping numeric vendor, product, and class
-// codes to human-readable names. Obtain one from LoadIDs or ParseIDs; the zero
-// value is not usable. Lookups on a nil *IDs are safe and return "".
+// codes to human-readable names. Obtain one from LoadIDs or ParseIDs. Lookups
+// on a nil or zero *IDs return "".
 type IDs struct {
 	vendors    map[uint16]string
 	products   map[uint32]string // key: productKey(vid, pid)

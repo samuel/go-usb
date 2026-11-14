@@ -49,8 +49,8 @@ type hwdbProp struct {
 
 // HWDB is udev's compiled hardware database, a fallback name source for systems
 // without usb.ids. It holds vendor and product names keyed by the
-// "usb:vVVVVpPPPP" modalias. Obtain one from LoadHWDB or ParseHWDB; the zero
-// value is not usable. Lookups on a nil *HWDB are safe and return "".
+// "usb:vVVVVpPPPP" modalias. Obtain one from LoadHWDB or ParseHWDB. Lookups on
+// a nil or zero *HWDB return "".
 //
 // Note that hwdb carries no class, subclass, or protocol names.
 type HWDB struct {
@@ -148,8 +148,7 @@ func (h *HWDB) Lookup(modalias string) map[string]string {
 	return h.query(modalias)
 }
 
-// query walks the trie matching modalias against node prefixes, recursing into
-// glob matching when a prefix char or child edge is a wildcard. Every offset is
+// query returns the properties matching modalias. Every offset is
 // bounds-checked, so a corrupt file yields no match rather than a panic.
 func (h *HWDB) query(modalias string) map[string]string {
 	if h == nil || len(h.data) == 0 {
@@ -164,7 +163,9 @@ func (h *HWDB) query(modalias string) map[string]string {
 	return out
 }
 
-// search collects into props the values of every node matching modalias.
+// search collects into props the values of every node matching modalias. It
+// walks the trie matching modalias against node prefixes, switching to glob
+// matching when a prefix character or child edge is a wildcard.
 func (h *HWDB) search(modalias string, props map[string]hwdbProp) {
 	budget := hwdbQueryBudget
 

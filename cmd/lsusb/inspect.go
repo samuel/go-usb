@@ -11,7 +11,7 @@ import (
 
 // inspect opens the device matching vid and pid and prints read-only details:
 // handle queries, string descriptors, the descriptor tree, and the BOS. It
-// performs no data transfers.
+// issues only read-only control requests.
 func inspect(ctx context.Context, usbCtx *usb.Context, vidStr, pidStr string) {
 	vid, err := parseHex(vidStr, 16, 16)
 	if err != nil {

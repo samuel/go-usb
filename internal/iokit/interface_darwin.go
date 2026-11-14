@@ -239,7 +239,8 @@ func (in *Interface) BusFrameNumber() (uint64, error) {
 // SubmitIsoch queues an asynchronous isochronous transfer on the endpoint, one
 // packet per reqLengths entry, starting at bus frame frameStart, over the
 // contiguous buffer buf. done fires on the run-loop thread with the overall
-// IOReturn and the per-packet results. The caller must keep buf alive until then.
+// IOReturn and the per-packet results. The caller must keep buf alive, on the
+// heap, until then.
 func (in *Interface) SubmitIsoch(endpoint uint8, buf []byte, frameStart uint64, reqLengths []int, done func(result uint32, packets []IsoResult)) (CompletionID, error) {
 	ref, ok := in.pipeFor(endpoint)
 	if !ok {
@@ -325,10 +326,14 @@ func (in *Interface) ConfiguredStreams(endpoint uint8) (uint32, error) {
 
 // SubmitStreamRead queues an asynchronous IN transfer on one stream of the
 // endpoint's pipe. The stream must have been configured with CreateStreams.
+// done runs on the run-loop thread with the IOReturn and the bytes read; the
+// caller must keep buf alive, on the heap, until then.
 func (in *Interface) SubmitStreamRead(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitStream(vtReadStreamsPipeAsyncTO, endpoint, streamID, buf, done)
 }
 
+// SubmitStreamWrite queues an asynchronous OUT transfer of buf on one stream of
+// the endpoint's pipe, with the same requirements as SubmitStreamRead.
 func (in *Interface) SubmitStreamWrite(endpoint uint8, streamID uint32, buf []byte, done func(result uint32, n int)) (CompletionID, error) {
 	return in.submitStream(vtWriteStreamsPipeAsyncTO, endpoint, streamID, buf, done)
 }

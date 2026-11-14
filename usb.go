@@ -154,6 +154,5 @@ func (c *Context) EnumerateDevices(ctx context.Context) ([]*Device, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// TODO: cache devices in the context and avoid some refetches when possible?
 	return enumerateDevices(ctx)
 }

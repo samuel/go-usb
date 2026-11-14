@@ -9,7 +9,9 @@
 //	lsusb -hwdb <path>              # use a specific udev hwdb.bin
 //	lsusb -vid 0x1234 -pid 0x5678   # also open that device and print its details
 //
-// It performs no data transfers, so it is safe to run against live devices.
+// It only reads. With -vid/-pid it opens the device and issues standard
+// GET_DESCRIPTOR and GET_CONFIGURATION control requests; it claims no
+// interface and performs no bulk, interrupt, or isochronous transfers.
 package main
 
 import (
@@ -35,7 +37,7 @@ func parseHex(s string, base, bitSize int) (uint64, error) {
 	if s == "" {
 		return 0, strconv.ErrSyntax
 	}
-	// TrimLeft("0xX") would also strip leading zero digits and accept "x12".
+	// Strip only a 0x/0X prefix; leading zeros are digits.
 	if rest, ok := strings.CutPrefix(s, "0x"); ok {
 		s = rest
 	} else {
@@ -173,8 +175,8 @@ func listDevices(w io.Writer, roots []*usb.Device, ids *usbids.IDs, hwdb *usbids
 //	/:  Bus 001.Port 001: Dev 001, Class=root_hub, Driver=xhci_hcd/16p, 480M
 //	    |__ Port 007: Dev 002, If 0, Class=Hub, Driver=hub/4p, 480M
 //
-// Root hubs get one line; every other device gets one line per interface,
-// indented by depth.
+// Root hubs get one line; every other device gets one line per interface, or
+// one line using the device class when it has no interfaces, indented by depth.
 func treeDevices(w io.Writer, roots []*usb.Device, ids *usbids.IDs) {
 	sorted := slices.Clone(roots)
 	slices.SortFunc(sorted, func(a, b *usb.Device) int { return cmp.Compare(a.BusNum, b.BusNum) })
