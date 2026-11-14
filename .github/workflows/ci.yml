@@ -36,9 +36,35 @@ jobs:
         run: go test -race ./...
 
       - name: cross-compile (other Linux arches)
+        # Building the test binaries too catches tests that only compile on
+        # 64-bit hosts, and compiles the PowerPC-family golden ioctl test.
         run: |
-          for arch in 386 arm arm64 s390x; do
-            echo "GOARCH=$arch"; GOARCH=$arch go build ./...
+          for arch in 386 arm arm64 s390x ppc64 ppc64le mips mipsle mips64 mips64le riscv64 loong64; do
+            for tags in "" usbhw; do
+              echo "GOARCH=$arch tags=[$tags]"
+              GOARCH=$arch go build -tags "$tags" ./...
+              GOARCH=$arch go test -tags "$tags" -c -o "$RUNNER_TEMP/test-$arch/" ./... > /dev/null
+            done
+          done
+
+      - name: cross-compile (macOS)
+        run: |
+          for arch in arm64 amd64; do
+            echo "GOOS=darwin GOARCH=$arch"
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build ./...
+            GOOS=darwin GOARCH=$arch go vet ./...
+            GOOS=darwin GOARCH=$arch go vet -tags usbhw ./...
+          done
+
+      - name: fuzz (30s per target)
+        # Runs every Fuzz target, one at a time, since go test -fuzz takes a
+        # single target per package.
+        run: |
+          for pkg in $(go list ./...); do
+            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+              echo "$pkg $target"
+              go test -run '^$' -fuzz "^$target\$" -fuzztime 30s "$pkg"
+            done
           done
 
   macos:
@@ -74,7 +100,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-      - name: golangci-lint
+      - name: golangci-lint (Linux and macOS, with and without usbhw)
         run: |
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
-          "$(go env GOPATH)/bin/golangci-lint" run ./...
+          lint="$(go env GOPATH)/bin/golangci-lint"
+          for goos in linux darwin; do
+            for tags in "" usbhw; do
+              echo "GOOS=$goos tags=[$tags]"
+              GOOS=$goos "$lint" run --build-tags "$tags" ./...
+            done
+          done

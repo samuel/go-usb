@@ -468,8 +468,11 @@ go test ./...
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet` (with and without `usbhw`),
-`go test -race`, a cross-compile for other Linux architectures, and
-`golangci-lint`; a nightly workflow runs the `qemu-test` integration suite.
+`go test -race` on Linux and macOS, a cross-compile of the packages and their test
+binaries for every Linux architecture Go supports (including the 32-bit and
+PowerPC/MIPS ones) and for macOS, a 30-second run of each fuzz target, and
+`golangci-lint` for Linux and macOS with and without `usbhw`; a nightly workflow
+runs the `qemu-test` integration suite.
 
 Integration tests that drive the real kernel USB stack (sysfs, `/dev/bus/usb`
 ioctls, the URB submit/reap/epoll engine, iso, streams) are guarded by the

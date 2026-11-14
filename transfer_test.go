@@ -80,8 +80,10 @@ func TestCheckTransferLength(t *testing.T) {
 	if err := checkTransferLength(maxTransferLength); err != nil {
 		t.Errorf("max length rejected: %v", err)
 	}
-	if math.MaxInt > math.MaxInt32 {
-		if err := checkTransferLength(maxTransferLength + 1); err == nil {
+	// On a 32-bit platform no int exceeds the limit. The value is computed at
+	// run time so the test still compiles there.
+	if over := int64(maxTransferLength) + 1; over <= math.MaxInt {
+		if err := checkTransferLength(int(over)); err == nil {
 			t.Error("length over MaxInt32 accepted")
 		}
 	}
