@@ -15,15 +15,15 @@ import (
 	"samuelks.com/usb/internal/iokit"
 )
 
-// captureTarget finds the device USB_CAPTURE_DEVICE ("vvvv:pppp", hex) names
-// and an interface of it with an interrupt IN endpoint. Capturing takes the
-// device from macOS for the test's duration, so the test runs only on a
-// device named explicitly, and only as root.
-func captureTarget(t *testing.T) (*Device, *Interface, uint8) {
+// captureDevice finds the device the environment variable env names
+// ("vvvv:pppp", hex). Capturing takes the device from macOS for the test's
+// duration, so these tests run only on a device named explicitly, and only
+// as root.
+func captureDevice(t *testing.T, env string) *Device {
 	t.Helper()
-	spec := os.Getenv("USB_CAPTURE_DEVICE")
+	spec := os.Getenv(env)
 	if spec == "" {
-		t.Skip("set USB_CAPTURE_DEVICE=vvvv:pppp to name a HID device the test may capture")
+		t.Skipf("set %s=vvvv:pppp to name a device the test may capture", env)
 	}
 	if !iokit.CaptureAllowed() {
 		t.Skip("capturing needs root")
@@ -32,26 +32,34 @@ func captureTarget(t *testing.T) (*Device, *Interface, uint8) {
 	vid, err1 := strconv.ParseUint(vs, 16, 16)
 	pid, err2 := strconv.ParseUint(ps, 16, 16)
 	if err1 != nil || err2 != nil {
-		t.Fatalf("bad USB_CAPTURE_DEVICE %q", spec)
+		t.Fatalf("bad %s %q", env, spec)
 	}
 	roots, err := NewContext().EnumerateDevices(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range allDevices(roots) {
-		if d.VendorID != uint16(vid) || d.ProductID != uint16(pid) {
-			continue
+		if d.VendorID == uint16(vid) && d.ProductID == uint16(pid) {
+			return d
 		}
-		for _, in := range d.Interfaces {
-			for _, ep := range in.Endpoints {
-				if ep.Address&0x80 != 0 && ep.Attributes&0x03 == 0x03 && in.Driver != "" {
-					return d, in, ep.Address
-				}
-			}
-		}
-		t.Fatalf("%s has no driver-owned interface with an interrupt IN endpoint", spec)
 	}
 	t.Fatalf("no device %s", spec)
+	return nil
+}
+
+// captureTarget finds the device USB_CAPTURE_DEVICE names and an interface
+// of it with an interrupt IN endpoint and a driver.
+func captureTarget(t *testing.T) (*Device, *Interface, uint8) {
+	t.Helper()
+	d := captureDevice(t, "USB_CAPTURE_DEVICE")
+	for _, in := range d.Interfaces {
+		for _, ep := range in.Endpoints {
+			if ep.Address&0x80 != 0 && ep.Attributes&0x03 == 0x03 && in.Driver != "" {
+				return d, in, ep.Address
+			}
+		}
+	}
+	t.Fatalf("%04x:%04x has no driver-owned interface with an interrupt IN endpoint", d.VendorID, d.ProductID)
 	return nil, nil, 0
 }
 

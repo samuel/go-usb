@@ -51,7 +51,7 @@ platforms.
 | Zero-copy DMA buffers (`libusb_dev_mem_alloc`) | `AllocDMABuffer`, `FreeDMABuffer` |
 | Bus / port / parent topology | `Device.BusNum`/`DevNum`/`Port`/`Children`, `cmd/lsusb -t` |
 | Vendor/product/class names | `usbids` package: `LoadIDs` (`usb.ids`) + `LoadHWDB` (udev hwdb fallback), `(*IDs).ClassName`; `(*Device).Name(sources...)` |
-| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; iso/streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver detach captures the whole device (root); hub-port, privilege, and DMA-buffer methods return `ErrUnsupported` |
+| macOS backend | ◑ enumeration, open, sync + async bulk/interrupt, iso & bulk streams, hotplug (IOKit via purego; bulk streams unverified on hw). Same `DeviceHandle` API as Linux; kernel-driver detach captures the whole device (root); hub-port, privilege, and DMA-buffer methods return `ErrUnsupported` |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
 | Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
@@ -84,10 +84,11 @@ platforms.
   synchronous and asynchronous, complete on a dedicated CFRunLoop thread and
   honor `ctx` cancellation and deadlines; IOUSBLib calls are serialized, but no
   transfer holds the handle while it waits, so IN and OUT run concurrently. **Isochronous
-  transfers (`SubmitIso`) and bulk streams (`AllocStreams`/`SubmitBulkStream`) are
-  implemented (via `IOUSBInterfaceInterface650`, macOS 10.9+) but have not been run
-  against real hardware** — no claimable iso/stream device was available — so treat
-  them as untested. **Hotplug** (`HotplugEvents`) works via IOKit matching
+  transfers** (`SubmitIso`, via `IOUSBInterfaceInterface650`, macOS 10.9+) are
+  verified on a webcam microphone captured with `DetachKernelDriver`. **Bulk
+  streams** (`AllocStreams`/`SubmitBulkStream`) are implemented but unverified:
+  they need a UAS device, and macOS never captures mass-storage interfaces, so
+  no UAS interface can be claimed. **Hotplug** (`HotplugEvents`) works via IOKit matching
   notifications (future-only, like Linux). The handle has every Linux method, so
   code compiles on both: `Speed`, `ConnectInfo`, `KernelDriver`, and
   `Capabilities` (only `CapNoPacketSizeLim`) work, and the hub-port,
