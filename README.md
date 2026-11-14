@@ -1,5 +1,8 @@
 # go-usb
 
+[![CI](https://github.com/samuel/go-usb/actions/workflows/ci.yml/badge.svg)](https://github.com/samuel/go-usb/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/samuelks.com/usb.svg)](https://pkg.go.dev/samuelks.com/usb)
+
 A pure-Go USB library (**no cgo, no libusb dependency**). It provides the
 capability set of [libusb](https://libusb.info/): device enumeration,
 descriptors, synchronous and asynchronous transfers, isochronous transfers, USB 3
@@ -486,8 +489,8 @@ CI (`.github/workflows/ci.yml`) runs gofmt, `go vet` (with and without `usbhw`),
 `go test -race` on Linux and macOS, a cross-compile of the packages and their test
 binaries for every Linux architecture Go supports (including the 32-bit and
 PowerPC/MIPS ones) and for macOS, a 30-second run of each fuzz target, and
-`golangci-lint` for Linux and macOS with and without `usbhw`; a nightly workflow
-runs the `qemu-test` integration suite.
+`golangci-lint` for Linux and macOS with and without `usbhw`, and the
+`qemu-test` integration suite under KVM.
 
 Integration tests that drive the real kernel USB stack (sysfs, `/dev/bus/usb`
 ioctls, the URB submit/reap/epoll engine, iso, streams) are guarded by the

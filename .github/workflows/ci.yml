@@ -110,3 +110,30 @@ jobs:
               GOOS=$goos "$lint" run --build-tags "$tags" ./...
             done
           done
+
+  # The usbhw suite against QEMU-emulated devices: the real ioctl, URB, iso,
+  # and hotplug paths, one VM per device class.
+  qemu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      - name: Install qemu-test
+        run: go install samuelks.com/qemu-test@latest
+
+      - name: Run usbhw suite
+        run: ./run-qemu-tests.sh -kvm on -- -timeout 5m
