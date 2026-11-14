@@ -41,22 +41,23 @@ type UeventReader struct {
 
 // NewUeventReader opens and binds the netlink uevent socket and starts reading.
 // It calls onMessage with each kernel uevent, and onOverflow when the socket's
-// receive buffer overflowed and uevents were lost. Binding requires
-// CAP_NET_ADMIN; without it the error wraps unix.EPERM.
+// receive buffer overflowed and uevents were lost. The kernel lets any process
+// join the uevent group, so binding fails, with unix.EPERM, only where a
+// sandbox forbids it.
 func NewUeventReader(onMessage func(map[string]string), onOverflow func()) (*UeventReader, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
 	if err != nil {
 		return nil, fmt.Errorf("usb: netlink socket: %w", err)
 	}
 	// Uevents are dropped on receive-buffer overflow, so ask for a large buffer.
-	// SO_RCVBUFFORCE bypasses the rmem_max cap and needs the CAP_NET_ADMIN we
-	// already hold; fall back to SO_RCVBUF if it fails.
+	// SO_RCVBUFFORCE bypasses the rmem_max cap but needs CAP_NET_ADMIN; without
+	// it, fall back to SO_RCVBUF, which rmem_max caps.
 	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 1<<21); err != nil {
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<21)
 	}
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
 		_ = unix.Close(fd)
-		return nil, fmt.Errorf("usb: bind netlink uevent group (needs CAP_NET_ADMIN): %w", err)
+		return nil, fmt.Errorf("usb: bind netlink uevent group: %w", err)
 	}
 
 	epfd, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)

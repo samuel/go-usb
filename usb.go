@@ -55,8 +55,8 @@ func (c *Context) Close() error {
 }
 
 // HotplugEvents returns a channel that receives device arrival and removal
-// events. The first call starts background monitoring, which on Linux requires
-// CAP_NET_ADMIN and otherwise returns ErrHotplugUnsupported.
+// events. The first call starts background monitoring. It needs no special
+// privileges; it returns ErrHotplugUnsupported where the platform refuses it.
 //
 // Only events occurring after the call are delivered; devices already present
 // are not replayed. When events are lost, because the subscriber did not keep up

@@ -9,13 +9,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestUeventReaderBind brings up the real netlink uevent socket. It needs
-// CAP_NET_ADMIN to bind the kernel uevent group; it skips (rather than fails)
-// on EPERM so it is harmless when run unprivileged.
+// TestUeventReaderBind brings up the real netlink uevent socket. Any process
+// may bind the kernel uevent group; it skips on EPERM, which a sandbox can
+// cause.
 func TestUeventReaderBind(t *testing.T) {
 	r, err := NewUeventReader(func(map[string]string) {}, nil)
 	if errors.Is(err, unix.EPERM) {
-		t.Skip("netlink uevent group needs CAP_NET_ADMIN")
+		t.Skip("binding the netlink uevent group was refused")
 	}
 	if err != nil {
 		t.Fatalf("NewUeventReader: %v", err)

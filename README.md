@@ -397,7 +397,7 @@ replayed. Filter in your own loop:
 ```go
 ch, err := usbCtx.HotplugEvents()
 if errors.Is(err, usb.ErrHotplugUnsupported) {
-    // Needs CAP_NET_ADMIN. Fall back to calling EnumerateDevices periodically.
+    // Refused, e.g. by a sandbox. Fall back to calling EnumerateDevices periodically.
     return
 } else if err != nil {
     log.Fatal(err)
@@ -409,9 +409,10 @@ for ev := range ch { // closed by usbCtx.Close()
 }
 ```
 
-On Linux, binding the kernel uevent socket requires **CAP_NET_ADMIN/root** (the
-only unprivileged source is libudev, which this library avoids) and otherwise
-returns `ErrHotplugUnsupported`; macOS needs no special privileges. When events
+Hotplug needs no special privileges on either platform. On Linux it reads the
+kernel's uevent netlink socket directly (no libudev); a sandbox that forbids
+joining its multicast group makes `HotplugEvents` return
+`ErrHotplugUnsupported`. When events
 are lost — the consumer fell behind its 16-event buffer, or on Linux the kernel's
 netlink buffer overflowed (`ENOBUFS`) — the channel receives a
 `usb.HotplugEventsLost` event once there is room; re-enumerate then to resync.

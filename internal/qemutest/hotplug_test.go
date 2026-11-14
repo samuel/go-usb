@@ -59,7 +59,7 @@ func TestHotplugArriveAndLeave(t *testing.T) {
 
 	ch, err := c.HotplugEvents()
 	if errors.Is(err, usb.ErrHotplugUnsupported) {
-		t.Skip("hotplug needs CAP_NET_ADMIN (should be present as root in the VM)")
+		t.Skipf("hotplug unavailable: %v", err)
 	}
 	if err != nil {
 		t.Fatalf("HotplugEvents: %v", err)

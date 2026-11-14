@@ -12,8 +12,8 @@ import (
 
 // newHotplugReader opens the netlink uevent source and delivers each USB device
 // add or remove as a HotplugEvent, and a receive-buffer overflow as
-// HotplugEventsLost. Binding the socket requires CAP_NET_ADMIN; without it the
-// error is ErrHotplugUnsupported.
+// HotplugEventsLost. A bind refused with EPERM is reported as
+// ErrHotplugUnsupported.
 var newHotplugReader = func(onEvent func(HotplugEvent)) (hotplugReader, error) {
 	r, err := usbfs.NewUeventReader(func(m map[string]string) {
 		if ev, ok := ueventToHotplugEvent(m); ok {

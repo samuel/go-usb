@@ -2,10 +2,10 @@ package usb
 
 import "errors"
 
-// ErrHotplugUnsupported is returned by HotplugEvents when hotplug monitoring
-// cannot be started, most often for lack of privileges. It wraps the underlying
-// error.
-var ErrHotplugUnsupported = errors.New("usb: hotplug unsupported (Linux: requires CAP_NET_ADMIN)")
+// ErrHotplugUnsupported is returned by HotplugEvents when the process may not
+// receive hotplug events, such as on Linux in a sandbox that forbids joining the
+// kernel's uevent netlink group. It wraps the underlying error.
+var ErrHotplugUnsupported = errors.New("usb: hotplug unsupported")
 
 // HotplugEventType distinguishes device arrival, removal, and lost events.
 type HotplugEventType int
