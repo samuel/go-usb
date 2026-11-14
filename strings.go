@@ -301,10 +301,22 @@ func (h *DeviceHandle) BOSDescriptor(ctx context.Context) (*BOSDescriptor, error
 		return nil, fmt.Errorf("usb: failed to read BOS: %w", err)
 	}
 	// Parse only what the device returned; the rest of buf is zero padding.
-	buf = buf[:n]
+	return parseBOS(buf[:n])
+}
 
+// parseBOS decodes a BOS descriptor: the 5-byte header followed by its device
+// capability records. A truncated or malformed record ends the parse; records
+// before it are kept.
+func parseBOS(buf []byte) (*BOSDescriptor, error) {
+	const hdrLen = 5
+	if len(buf) < hdrLen {
+		return nil, fmt.Errorf("usb: short BOS descriptor: %d bytes", len(buf))
+	}
+	if buf[1] != descTypeBOS {
+		return nil, fmt.Errorf("usb: unexpected descriptor type %#x, want BOS", buf[1])
+	}
 	bos := &BOSDescriptor{}
-	for off := len(hdr); off+2 <= len(buf); {
+	for off := hdrLen; off+2 <= len(buf); {
 		recLen := int(buf[off])
 		if recLen < 3 || off+recLen > len(buf) {
 			break

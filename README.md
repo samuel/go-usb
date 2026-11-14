@@ -451,7 +451,9 @@ Flags:
   search the standard locations). hwdb supplies vendor/product names only; class
   names (`-v`/`-t`) still require a `usb.ids` database.
 - `-vid <id> -pid <id>` — also open the matching device and print read-only details
-  (capabilities, speed, active configuration, bound kernel driver):
+  (speed, capabilities, active configuration, manufacturer/product/serial strings,
+  each interface's driver, the full descriptor tree, and, for USB 2.01 and later,
+  the BOS capabilities). The output is the same on Linux and macOS:
 
 ```bash
 go run ./cmd/lsusb -vid 0x0557 -pid 0x7000

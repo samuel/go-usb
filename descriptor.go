@@ -56,6 +56,8 @@ type ConfigurationDescriptor struct {
 	TotalLength        uint16
 	NumInterfaces      byte
 	ConfigurationValue byte
+	// ConfigurationIndex is iConfiguration, the index of the string
+	// descriptor naming the configuration, or 0 for none.
 	ConfigurationIndex byte
 	// Attributes is a bitmask: bit 6 self powered, bit 5 remote wakeup.
 	Attributes byte
@@ -92,8 +94,10 @@ type InterfaceDescriptor struct {
 	InterfaceClass    byte
 	InterfaceSubclass byte
 	InterfaceProtocol byte
-	InterfaceIndex    byte
-	Endpoints         []*EndpointDescriptor
+	// InterfaceIndex is iInterface, the index of the string descriptor naming
+	// the interface, or 0 for none.
+	InterfaceIndex byte
+	Endpoints      []*EndpointDescriptor
 	// Extra holds the raw class specific descriptors belonging to this
 	// interface, e.g. HID (0x21) or CS_INTERFACE (0x24).
 	Extra []byte

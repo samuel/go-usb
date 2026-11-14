@@ -32,6 +32,27 @@ const (
 	SpeedSuperPlus
 )
 
+// String returns the speed's name: "low", "full", "high", "wireless",
+// "super", "super+", or "unknown".
+func (s Speed) String() string {
+	switch s {
+	case SpeedLow:
+		return "low"
+	case SpeedFull:
+		return "full"
+	case SpeedHigh:
+		return "high"
+	case SpeedWireless:
+		return "wireless"
+	case SpeedSuper:
+		return "super"
+	case SpeedSuperPlus:
+		return "super+"
+	default:
+		return "unknown"
+	}
+}
+
 // ConnectInfo describes a device's bus connection.
 type ConnectInfo struct {
 	// DevNum is the device number the kernel assigned on its bus.

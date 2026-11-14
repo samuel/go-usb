@@ -145,34 +145,6 @@ func TestBOSDescriptor(t *testing.T) {
 	}
 }
 
-// capRecord builds a BOS device-capability descriptor record.
-func capRecord(capType byte, payload []byte) []byte {
-	rec := make([]byte, 3+len(payload))
-	rec[0] = byte(len(rec))
-	rec[1] = descTypeDeviceCapability
-	rec[2] = capType
-	copy(rec[3:], payload)
-	return rec
-}
-
-// bosBlob builds a full BOS descriptor: the header, with wTotalLength and
-// bNumDeviceCaps filled in, followed by the capability records.
-func bosBlob(caps ...[]byte) []byte {
-	total := 5
-	for _, c := range caps {
-		total += len(c)
-	}
-	blob := make([]byte, 5, total)
-	blob[0] = 0x05
-	blob[1] = descTypeBOS
-	binary.LittleEndian.PutUint16(blob[2:], uint16(total))
-	blob[4] = byte(len(caps))
-	for _, c := range caps {
-		blob = append(blob, c...)
-	}
-	return blob
-}
-
 func TestBOSDescriptorDecode(t *testing.T) {
 	ssp := []byte{
 		0x00,                   // bReserved
