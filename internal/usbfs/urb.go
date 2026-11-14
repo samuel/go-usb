@@ -31,6 +31,11 @@ const (
 // caller-chosen integer id. Both are uintptr rather than Go pointers, keeping the
 // layout exact and consistent with the package's no-Pinner strategy; never store
 // a live Go pointer in either.
+//
+// The kernel keeps a submitted URB's address, and the buffer address in it,
+// until the URB is reaped, and the runtime tracks neither. So the URB and its
+// buffer must be heap-allocated (a goroutine stack moves when it grows) and
+// referenced from Go until the reap; see the package documentation.
 type URB struct {
 	Type         byte
 	Endpoint     byte

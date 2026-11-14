@@ -219,7 +219,9 @@ func (d *DeviceDesc) ControlTransfer(ctx context.Context, requestType, request b
 		return 0, fmt.Errorf("usb: control data length %d exceeds wLength max %d", len(data), maxControlLength)
 	}
 
-	// Deliberately not pinned; see the package documentation.
+	// The kernel reads data's address from the struct, so data must be on the
+	// heap; see the package documentation.
+	escapeToHeap(data)
 	var dataPtr uintptr
 	if len(data) != 0 {
 		dataPtr = uintptr(unsafe.Pointer(&data[0]))
@@ -394,6 +396,9 @@ func (d *DeviceDesc) BulkTransfer(ctx context.Context, ep int, dir Direction, da
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// The kernel reads data's address from the struct, so data must be on the
+	// heap; see the package documentation.
+	escapeToHeap(data)
 	var dataPtr uintptr
 	if len(data) != 0 {
 		dataPtr = uintptr(unsafe.Pointer(&data[0]))

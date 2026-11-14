@@ -134,6 +134,13 @@ func (h *DeviceHandle) submit(urbType byte, endpoint int, dir Direction, numberO
 
 // submitBuffer builds a URB of urbType for the validated endpoint address over
 // buf and registers it.
+//
+// The kernel keeps the URB's address and buf's after the submit returns, as
+// untracked uintptrs, so both must be heap objects that stay referenced until
+// the URB is reaped. The Transfer guarantees it: it holds buf and the URB (from
+// the pool, so heap-allocated), and the handle's transfer map holds the
+// Transfer, which makes buf escape to the heap. Keep that true when changing
+// this path; nothing else enforces it.
 func (h *DeviceHandle) submitBuffer(urbType byte, addr uint8, flags uint32, numberOfPackets int32, buf []byte) (*Transfer, error) {
 	var bufPtr uintptr
 	if len(buf) != 0 {

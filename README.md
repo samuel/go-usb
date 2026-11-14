@@ -2,26 +2,22 @@
 
 A pure-Go USB library — **no cgo, no libusb dependency**. It provides the
 capability set of [libusb](https://libusb.info/): device enumeration,
-descriptors, synchronous and asynchronous transfers, and device management. On
-**Linux** it is built directly on sysfs and the usbfs ioctl interface. **macOS**
-support is being added in phases: it currently provides device enumeration;
-device open with **synchronous transfers** (control, bulk, interrupt), interface
-claim, configuration/alt-setting selection, reset, clear-halt, and string/BOS
-descriptor reads; **asynchronous bulk/interrupt transfers**; **isochronous
-transfers and USB 3.0 bulk streams**; and **hotplug** (`HotplugEvents`) — all via
-IOKit, called at runtime through [purego](https://github.com/ebitengine/purego) so
-the build stays cgo-free. (The macOS iso and bulk-stream paths are code-complete
-but not yet validated on hardware — see Requirements.)
+descriptors, synchronous and asynchronous transfers, isochronous transfers, USB 3
+bulk streams, hotplug, and device management, on **Linux** and **macOS** with the
+same API. On Linux it is built directly on sysfs and the usbfs ioctl interface;
+on macOS it uses IOKit, called at runtime through
+[purego](https://github.com/ebitengine/purego), so the build stays cgo-free on
+both.
 
-This is a work in progress. See [`todo.md`](todo.md) for the roadmap. Working
-today: sysfs enumeration with full hierarchical descriptor parsing, device
-open/claim, synchronous and asynchronous control/bulk/interrupt transfers,
-isochronous transfers, bulk streams, hotplug via netlink uevents, device
-management (reset, configuration, kernel-driver attach/detach, hub-port and
-drop-privileges ioctls), lsusb-style enumeration/naming (endpoints, associated
-device nodes, power/wakeup, qualified `usb.ids` class names, with a udev hwdb name
-fallback when `usb.ids` is absent), buffer pooling / zero-copy DMA buffers, and typed errors shared by both
-platforms.
+The macOS exceptions: `ClaimPort`, `ReleasePort`, `DropPrivileges`, and the
+DMA-buffer methods have no IOKit equivalent and return `ErrUnsupported`;
+detaching kernel drivers captures the whole device and needs root; and bulk
+streams have not been validated on hardware (see Requirements).
+
+Beyond the transfers it offers lsusb-style enumeration and naming (endpoints,
+associated device nodes, power/wakeup, qualified `usb.ids` class names, with a udev
+hwdb name fallback when `usb.ids` is absent), buffer pooling and zero-copy DMA
+buffers (Linux), and typed errors shared by both platforms.
 
 ## Feature parity with libusb
 
@@ -58,7 +54,7 @@ platforms.
 
 ## Requirements
 
-- Go 1.24+ (uses `os.OpenRoot`).
+- Go 1.26+ (the `go.mod` minimum; the code uses `os.OpenRoot` and `fs.ReadLink`).
 - The build is cgo-free on every supported OS (`CGO_ENABLED=0` works). The
   OS-specific backends are isolated behind a build-tag/filename boundary, so
   building for an unsupported OS fails cleanly with "build constraints exclude all

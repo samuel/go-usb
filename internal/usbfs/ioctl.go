@@ -25,9 +25,10 @@ var sysIoctl = func(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, 
 	var r uintptr
 	var scErr syscall.Errno
 	if dataPtr != nil {
-		// Deliberately not pinned: runtime.Pinner forces the data value to
-		// escape, and assume-no-moving-gc guarantees the pointer stays put.
-		// https://groups.google.com/g/golang-dev/c/_r_GkDSHDeY
+		// Converting to uintptr inside the Syscall call itself is an allowed
+		// unsafe.Pointer use: the argument stays alive, and a goroutine's stack
+		// does not move while it is in a syscall. Pointers the kernel reads from
+		// inside the argument are another matter; see the package documentation.
 		r, _, scErr = unix.Syscall(
 			unix.SYS_IOCTL,
 			uintptr(fd),
@@ -47,6 +48,13 @@ var sysIoctl = func(fd int, request IoctlRequest, dataPtr unsafe.Pointer) (int, 
 	}
 	return int(r), nil
 }
+
+// escapeToHeap makes the slices passed to it escape: the compiler cannot see
+// into a function value, so it allocates their backing arrays on the heap.
+// Code that stores a buffer's address as a uintptr in a kernel argument struct
+// calls it, because a uintptr is not tracked and a stack-allocated buffer
+// would move if the goroutine's stack grew before the syscall.
+var escapeToHeap = func([]byte) {}
 
 // errnoError is an errno together with the usb sentinel it maps to. It matches
 // both with errors.Is.
