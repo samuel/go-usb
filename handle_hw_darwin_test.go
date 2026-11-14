@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,8 +146,8 @@ func TestHandleQueries(t *testing.T) {
 		if _, err := h.KernelDriver(ctx, 200); err == nil {
 			t.Errorf("%04x:%04x: KernelDriver(200) succeeded", d.VendorID, d.ProductID)
 		}
-		if _, err := h.HubPortInfo(ctx); !errors.Is(err, ErrUnsupported) {
-			t.Errorf("HubPortInfo = %v, want ErrUnsupported", err)
+		if err := h.DropPrivileges(ctx, 1); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("DropPrivileges = %v, want ErrUnsupported", err)
 		}
 		if err := h.Close(); err != nil {
 			t.Errorf("%04x:%04x: Close: %v", d.VendorID, d.ProductID, err)
@@ -256,4 +257,54 @@ func TestEnumeratedDescriptors(t *testing.T) {
 		t.Skip("no devices")
 	}
 	t.Logf("checked %d devices", checked)
+}
+
+// TestHubPortInfo checks every hub's port map against enumeration: the port
+// count, each child's address on its port, and empty ports elsewhere. Hubs
+// open shared, so no privilege is needed.
+func TestHubPortInfo(t *testing.T) {
+	ctx := context.Background()
+	roots, err := NewContext().EnumerateDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubs := 0
+	for _, d := range allDevices(roots) {
+		if d.DevPath == "" {
+			continue
+		}
+		h, err := d.Open()
+		if err != nil {
+			t.Errorf("%04x:%04x: open: %v", d.VendorID, d.ProductID, err)
+			continue
+		}
+		info, err := h.HubPortInfo(ctx)
+		h.Close() //nolint:errcheck // test cleanup
+		if d.Class != classHub {
+			if err == nil {
+				t.Errorf("%04x:%04x: HubPortInfo succeeded on a non-hub", d.VendorID, d.ProductID)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%04x:%04x: HubPortInfo: %v", d.VendorID, d.ProductID, err)
+			continue
+		}
+		hubs++
+		want := make([]byte, d.NumPorts)
+		for _, c := range d.Children {
+			if c.Port < 1 || c.Port > len(want) {
+				t.Errorf("%04x:%04x: child on port %d of %d", d.VendorID, d.ProductID, c.Port, len(want))
+				continue
+			}
+			want[c.Port-1] = byte(c.DevNum)
+		}
+		if info.NumPorts != d.NumPorts || !slices.Equal(info.Ports, want) {
+			t.Errorf("%04x:%04x: HubPortInfo = %d %v, enumeration says %d %v", d.VendorID, d.ProductID, info.NumPorts, info.Ports, d.NumPorts, want)
+		}
+		t.Logf("%04x:%04x: %d ports %v", d.VendorID, d.ProductID, info.NumPorts, info.Ports)
+	}
+	if hubs == 0 {
+		t.Skip("no hub")
+	}
 }

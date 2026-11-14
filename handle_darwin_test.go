@@ -472,6 +472,26 @@ func TestDeviceQueries(t *testing.T) {
 	}
 }
 
+func TestHubPortInfoFake(t *testing.T) {
+	f := newFakeDevice()
+	h := openFake(t, f)
+	ctx := context.Background()
+	if _, err := h.HubPortInfo(ctx); err == nil {
+		t.Error("HubPortInfo on a non-hub succeeded")
+	}
+	f.hubPorts = []uint8{0, 5, 0, 9}
+	info, err := h.HubPortInfo(ctx)
+	if err != nil || info.NumPorts != 4 || !slices.Equal(info.Ports, []byte{0, 5, 0, 9}) {
+		t.Errorf("HubPortInfo = %+v, %v", info, err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.HubPortInfo(ctx); !errors.Is(err, ErrHandleClosed) {
+		t.Errorf("HubPortInfo after Close = %v", err)
+	}
+}
+
 func TestSpeedFromIOKit(t *testing.T) {
 	for in, want := range map[uint8]Speed{0: SpeedLow, 1: SpeedFull, 2: SpeedHigh, 3: SpeedSuper, 4: SpeedSuperPlus, 5: SpeedSuperPlus, 9: SpeedUnknown} {
 		if got := speedFromIOKit(in); got != want {
@@ -486,7 +506,6 @@ func TestUnsupportedOps(t *testing.T) {
 	ops := map[string]func() error{
 		"ClaimPort":      func() error { return h.ClaimPort(ctx, 1) },
 		"ReleasePort":    func() error { return h.ReleasePort(ctx, 1) },
-		"HubPortInfo":    func() error { _, err := h.HubPortInfo(ctx); return err },
 		"DropPrivileges": func() error { return h.DropPrivileges(ctx, 1) },
 		"AllocDMABuffer": func() error { _, err := h.AllocDMABuffer(64); return err },
 		"FreeDMABuffer":  func() error { return h.FreeDMABuffer(nil) },

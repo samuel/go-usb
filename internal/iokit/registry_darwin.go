@@ -2,11 +2,16 @@ package iokit
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"samuelks.com/usb/internal/usberr"
 )
 
 var (
@@ -18,6 +23,9 @@ var (
 
 	// devNodeKeys are the CFString keys devNodes reads.
 	devNodeKeys []uintptr
+	// portKey and addressKey are the CFString keys of a hub port's number
+	// and a device's bus address.
+	portKey, addressKey uintptr
 
 	// The addresses of the CFDictionary callback structs, passed through as
 	// pointers and never dereferenced.
@@ -40,6 +48,8 @@ func registerRegistry(cf, io uintptr) error {
 	for _, k := range []string{"BSD Name", "IOCalloutDevice", "IODialinDevice"} {
 		devNodeKeys = append(devNodeKeys, cfStringCreateWithCString(0, k, kCFStringEncodingUTF8))
 	}
+	portKey = cfStringCreateWithCString(0, "port", kCFStringEncodingUTF8)
+	addressKey = cfStringCreateWithCString(0, "USB Address", kCFStringEncodingUTF8)
 	var err error
 	if kCFTypeDictionaryKeyCallBacks, err = purego.Dlsym(cf, "kCFTypeDictionaryKeyCallBacks"); err != nil {
 		return err
@@ -110,24 +120,69 @@ func readConfigDescriptors(svc uint32, numConfigs int) [][]byte {
 }
 
 // countPorts returns the number of downstream ports of a hub device or host
-// controller: its AppleUSBHostPort children, or, for a hub, those of its hub
-// driver.
+// controller.
 func countPorts(entry uint32) int {
 	n := 0
+	eachPort(entry, func(uint32) { n++ })
+	return n
+}
+
+// eachPort calls fn for each downstream port of a hub device or host
+// controller: its AppleUSBHostPort children, or, for a hub, those of its hub
+// driver. fn must not retain the port.
+func eachPort(entry uint32, fn func(port uint32)) {
 	eachChild(entry, kIOServicePlane, func(child uint32) {
 		switch {
 		case ioObjectConformsTo(child, "AppleUSBHostPort"):
-			n++
+			fn(child)
 		case ioObjectConformsTo(child, "IOUSBHostInterface"):
 		default:
 			eachChild(child, kIOServicePlane, func(gc uint32) {
 				if ioObjectConformsTo(gc, "AppleUSBHostPort") {
-					n++
+					fn(gc)
 				}
 			})
 		}
 	})
-	return n
+}
+
+// HubPorts returns, for each downstream port of the hub, by port number - 1,
+// the address of the device attached to it, or 0 for an empty port. It fails
+// for a device that is not a hub.
+func (d *Device) HubPorts() ([]uint8, error) {
+	svc := findServiceByLocationID(d.loc)
+	if svc == 0 {
+		return nil, fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
+	}
+	defer ioObjectRelease(svc)
+	addrs := map[int]uint8{} // by port number
+	n := 0
+	eachPort(svc, func(port uint32) {
+		n++
+		num := n // a port without a number property counts in order
+		if b, ok := copyProperty(port, portKey).([]byte); ok && len(b) >= 4 {
+			num = int(binary.LittleEndian.Uint32(b))
+		}
+		var addr uint8
+		eachChild(port, kIOServicePlane, func(dev uint32) {
+			if ioObjectConformsTo(dev, "IOUSBHostDevice") {
+				if a, ok := copyProperty(dev, addressKey).(int64); ok {
+					addr = uint8(a)
+				}
+			}
+		})
+		addrs[num] = addr
+	})
+	if n == 0 {
+		return nil, errors.New("iokit: device is not a hub")
+	}
+	ports := make([]uint8, max(n, slices.Max(slices.Collect(maps.Keys(addrs)))))
+	for num, addr := range addrs {
+		if num >= 1 {
+			ports[num-1] = addr
+		}
+	}
+	return ports, nil
 }
 
 // devNodes returns the device nodes published below an interface: BSD names
@@ -157,16 +212,21 @@ func devNodes(iface uint32) []string {
 }
 
 // stringProperty returns entry's string property key, or "" if it has none.
-// Reading one property avoids decoding the whole, possibly large, table.
 func stringProperty(entry uint32, key uintptr) string {
+	str, _ := copyProperty(entry, key).(string)
+	return str
+}
+
+// copyProperty returns entry's property key decoded, or nil. Reading one
+// property avoids decoding the whole, possibly large, table.
+func copyProperty(entry uint32, key uintptr) any {
 	v := ioRegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0)
 	if v == 0 {
-		return ""
+		return nil
 	}
 	defer cfRelease(v)
-	s, _ := cfValueToGo(v)
-	str, _ := s.(string)
-	return str
+	val, _ := cfValueToGo(v)
+	return val
 }
 
 // eachChild calls fn for each of entry's children in plane. fn must not

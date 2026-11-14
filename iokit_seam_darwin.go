@@ -21,6 +21,8 @@ type ioDevice interface {
 	Speed() (uint8, error)
 	Address() (uint16, error)
 	InterfaceOwner(ifaceNum int) (string, error)
+	// HubPorts returns the address attached to each port, by port number - 1.
+	HubPorts() ([]uint8, error)
 	// EntryID identifies the device object; it changes on re-enumeration.
 	EntryID() uint64
 	ReEnumerate(options uint32) error

@@ -1,6 +1,7 @@
 package usb
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -30,6 +31,8 @@ type fakeDevice struct {
 	speed   uint8
 	address uint16
 	owners  map[int]string
+	// hubPorts is HubPorts' answer; nil means the device is not a hub.
+	hubPorts []uint8
 	// keepOwners marks the interfaces whose drivers a capture leaves bound,
 	// as macOS does for mass storage.
 	keepOwners map[int]bool
@@ -224,6 +227,13 @@ func (f *fakeDevice) ReEnumerate(options uint32) error {
 		in.mu.Unlock()
 	}
 	return nil
+}
+
+func (f *fakeDevice) HubPorts() ([]uint8, error) {
+	if f.hubPorts == nil {
+		return nil, errors.New("not a hub")
+	}
+	return f.hubPorts, nil
 }
 
 func (f *fakeDevice) Speed() (uint8, error)    { return f.speed, nil }

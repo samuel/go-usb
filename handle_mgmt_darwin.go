@@ -101,32 +101,46 @@ func unsupported(op string) error {
 	return fmt.Errorf("usb: %s: %w", op, ErrUnsupported)
 }
 
-// ClaimPort is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
+// ClaimPort is not supported on macOS: IOKit has no user-space way to keep
+// the system from binding drivers to whatever is attached to a hub port. It
+// returns an error wrapping ErrUnsupported. To keep drivers off a device,
+// capture it with DetachKernelDriver.
 func (h *DeviceHandle) ClaimPort(context.Context, int) error {
 	return unsupported("ClaimPort")
 }
 
-// ReleasePort is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
+// ReleasePort is not supported on macOS, since ClaimPort is not; it returns an
+// error wrapping ErrUnsupported.
 func (h *DeviceHandle) ReleasePort(context.Context, int) error {
 	return unsupported("ReleasePort")
 }
 
-// HubPortInfo is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
-func (h *DeviceHandle) HubPortInfo(context.Context) (HubPortInfo, error) {
-	return HubPortInfo{}, unsupported("HubPortInfo")
+// HubPortInfo reports a hub's downstream ports, read from the registry's
+// port entries. It fails unless the handle is a hub's.
+func (h *DeviceHandle) HubPortInfo(ctx context.Context) (HubPortInfo, error) {
+	var info HubPortInfo
+	err := h.device(ctx, func(d ioDevice) error {
+		ports, err := d.HubPorts()
+		if err != nil {
+			return err
+		}
+		info = HubPortInfo{NumPorts: len(ports), Ports: ports}
+		return nil
+	})
+	return info, err
 }
 
-// DropPrivileges is not supported on macOS; it returns an error wrapping
-// ErrUnsupported.
+// DropPrivileges is not supported on macOS: IOKit has no per-handle interface
+// restriction like usbfs's. It returns an error wrapping ErrUnsupported.
 func (h *DeviceHandle) DropPrivileges(context.Context, uint32) error {
 	return unsupported("DropPrivileges")
 }
 
 // AllocDMABuffer is not supported on macOS; it returns an error wrapping
-// ErrUnsupported. Use an ordinary make([]byte, length) instead.
+// ErrUnsupported. Use an ordinary make([]byte, length) instead. IOKit's only
+// kernel-mapped transfer memory, from LowLatencyCreateBuffer, serves just its
+// low-latency isochronous calls; bulk and interrupt transfers map the
+// caller's buffer on every call regardless.
 func (h *DeviceHandle) AllocDMABuffer(int) ([]byte, error) {
 	return nil, unsupported("AllocDMABuffer")
 }

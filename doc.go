@@ -7,8 +7,8 @@
 // # Platform support
 //
 // Linux is fully supported. On macOS the DeviceHandle has the same methods,
-// but the hub-port, privilege, and DMA-buffer ones return an error wrapping
-// ErrUnsupported, and detaching kernel drivers captures the whole device,
+// but ClaimPort, ReleasePort, DropPrivileges, and the DMA-buffer ones return an
+// error wrapping ErrUnsupported, and detaching kernel drivers captures the whole device,
 // which needs root (see DeviceHandle.DetachKernelDriver). macOS enumeration fills every Device and
 // Interface field except Device.Wakeup, which IOKit does not report; an
 // Interface's Driver is the client holding it open, which may be a user

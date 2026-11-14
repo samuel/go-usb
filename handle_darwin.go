@@ -29,8 +29,8 @@ import (
 // but SetConfiguration and Reset fail with ErrAccess.
 //
 // Detaching kernel drivers captures the whole device; see DetachKernelDriver.
-// The hub-port, privilege, and DMA-buffer operations have no IOKit equivalent
-// and return an error wrapping ErrUnsupported.
+// ClaimPort, ReleasePort, DropPrivileges, and the DMA-buffer operations have no
+// IOKit equivalent and return an error wrapping ErrUnsupported.
 type DeviceHandle struct {
 	dev        *Device
 	loc        uint32 // locationID
