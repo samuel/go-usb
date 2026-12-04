@@ -1,12 +1,19 @@
+// Package iokit is the macOS backend for the usb package. It uses purego to call
+// CoreFoundation and IOKit at runtime, keeping the build cgo-free.
+//
+// Enumerate walks the IOUSB registry plane for the device topology, and the
+// IOService plane for interfaces and ports, and returns the device tree as plain
+// Go values. Device and Interface reach IOUSBLib through its CFPlugIn interfaces
+// for device I/O, with asynchronous completions delivered on a CFRunLoop running
+// on a dedicated OS thread.
 package iokit
 
 import (
-	"errors"
-	"fmt"
 	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	ioreg "samuelks.com/iokit"
 )
 
 // Node is one entry in the enumerated IOUSB registry tree, either a host
@@ -35,69 +42,39 @@ type InterfaceNode struct {
 	DevNodes []string
 }
 
-var (
-	ioRegistryGetRootEntry            func(mainPort uint32) uint32
-	ioIteratorNext                    func(iter uint32) uint32
-	ioObjectRelease                   func(obj uint32) int32
-	ioObjectConformsTo                func(obj uint32, className string) bool
-	ioObjectCopyClass                 func(obj uint32) uintptr
-	ioRegistryEntryCreateCFProperties func(entry uint32, props *uintptr, allocator uintptr, options uint32) int32
-	ioRegistryEntryGetChildIterator   func(entry uint32, plane string, iter *uint32) int32
+// Mach and CoreFoundation constants.
+const (
+	kCFAllocatorDefault         = 0 // a NULL allocator means the default one
+	kIOMainPortDefault          = 0 // MACH_PORT_NULL means the default main port
+	kernSuccess           int32 = 0
+	kCFStringEncodingUTF8       = ioreg.CFStringEncodingUTF8
+)
 
-	// IOUSBLib device I/O bindings.
-	ioServiceMatching              func(name string) uintptr
-	ioServiceGetMatchingServices   func(mainPort uint32, matching uintptr, iter *uint32) int32
+// IOUSBLib device I/O bindings.
+var (
 	ioCreatePlugInInterface        func(service uint32, pluginType, interfaceType uintptr, theInterface *unsafe.Pointer, score *int32) int32
 	cfUUIDGetConstantUUIDWithBytes func(alloc uintptr, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 uint8) uintptr
 )
-
-// kIOUSBPlane is the IORegistry plane mirroring the USB topology, the same plane
-// "ioreg -p IOUSB" walks.
-const kIOUSBPlane = "IOUSB"
-
-// kIOServicePlane is the IORegistry plane of provider-client attachments. A
-// device's interfaces appear only here, not in the IOUSB plane.
-const kIOServicePlane = "IOService"
 
 var (
 	loadOnce sync.Once
 	loadErr  error
 )
 
+// load loads CoreFoundation and IOKit through samuelks.com/iokit and binds the USB-specific
+// functions.
 func load() error {
 	loadOnce.Do(func() {
-		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err != nil {
-			loadErr = fmt.Errorf("iokit: load CoreFoundation: %w", err)
+		if loadErr = ioreg.Load(); loadErr != nil {
 			return
 		}
-		io, err := purego.Dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err != nil {
-			loadErr = fmt.Errorf("iokit: load IOKit: %w", err)
-			return
-		}
-		registerCoreFoundation(cf)
-		purego.RegisterLibFunc(&ioRegistryGetRootEntry, io, "IORegistryGetRootEntry")
-		purego.RegisterLibFunc(&ioIteratorNext, io, "IOIteratorNext")
-		purego.RegisterLibFunc(&ioObjectRelease, io, "IOObjectRelease")
-		purego.RegisterLibFunc(&ioObjectConformsTo, io, "IOObjectConformsTo")
-		purego.RegisterLibFunc(&ioObjectCopyClass, io, "IOObjectCopyClass")
-		purego.RegisterLibFunc(&ioRegistryEntryCreateCFProperties, io, "IORegistryEntryCreateCFProperties")
-		purego.RegisterLibFunc(&ioRegistryEntryGetChildIterator, io, "IORegistryEntryGetChildIterator")
-		purego.RegisterLibFunc(&ioServiceMatching, io, "IOServiceMatching")
-		purego.RegisterLibFunc(&ioServiceGetMatchingServices, io, "IOServiceGetMatchingServices")
+		cf, io := ioreg.CoreFoundation(), ioreg.IOKit()
 		purego.RegisterLibFunc(&ioCreatePlugInInterface, io, "IOCreatePlugInInterfaceForService")
 		purego.RegisterLibFunc(&cfUUIDGetConstantUUIDWithBytes, cf, "CFUUIDGetConstantUUIDWithBytes")
 		initUUIDs()
 		registerHotplug(io)
 		registerCapture(io)
-		if loadErr = registerAsync(cf); loadErr != nil {
-			return
-		}
-		// After registerAsync, which binds the CFString constructor.
-		if err := registerRegistry(cf, io); err != nil {
-			loadErr = fmt.Errorf("iokit: %w", err)
-		}
+		loadErr = registerAsync(cf)
 	})
 	return loadErr
 }
@@ -114,95 +91,54 @@ func Enumerate() ([]*Node, error) {
 		return nil, err
 	}
 
-	root := ioRegistryGetRootEntry(kIOMainPortDefault)
-	if root == 0 {
-		return nil, errors.New("iokit: IORegistryGetRootEntry returned null")
+	root, err := ioreg.RootEntry()
+	if err != nil {
+		return nil, err
 	}
-	defer ioObjectRelease(root)
-
-	var iter uint32
-	if kr := ioRegistryEntryGetChildIterator(root, kIOUSBPlane, &iter); kr != kernSuccess {
-		return nil, fmt.Errorf("iokit: IORegistryEntryGetChildIterator(root, IOUSB) failed: kern_return_t %#x", uint32(kr))
-	}
-	defer ioObjectRelease(iter)
+	defer root.Release()
 
 	var roots []*Node
-	for {
-		ctrl := ioIteratorNext(iter)
-		if ctrl == 0 {
-			break
-		}
+	for ctrl := range root.Children(ioreg.PlaneUSB) {
 		roots = append(roots, &Node{
-			Properties:   propsOf(ctrl),
-			ClassName:    classOf(ctrl),
+			Properties:   ctrl.Properties(),
+			ClassName:    ctrl.Class(),
 			IsController: true,
 			Children:     walkDevices(ctrl),
 			NumPorts:     countPorts(ctrl),
 		})
-		ioObjectRelease(ctrl)
 	}
 	return roots, nil
 }
 
 // walkDevices returns the IOUSBHostDevice subtrees among parent's IOUSB-plane
 // children.
-func walkDevices(parent uint32) []*Node {
-	var iter uint32
-	if ioRegistryEntryGetChildIterator(parent, kIOUSBPlane, &iter) != kernSuccess {
-		return nil
-	}
-	defer ioObjectRelease(iter)
-
+func walkDevices(parent ioreg.Object) []*Node {
 	var devs []*Node
-	for {
-		child := ioIteratorNext(iter)
-		if child == 0 {
-			break
+	for child := range parent.Children(ioreg.PlaneUSB) {
+		if !child.ConformsTo("IOUSBHostDevice") {
+			continue
 		}
-		if ioObjectConformsTo(child, "IOUSBHostDevice") {
-			props := propsOf(child)
-			numConfigs, _ := props["bNumConfigurations"].(int64)
-			devs = append(devs, &Node{
-				Properties:        props,
-				ClassName:         classOf(child),
-				Interfaces:        collectInterfaces(child),
-				Children:          walkDevices(child),
-				ConfigDescriptors: readConfigDescriptors(child, int(numConfigs)),
-				NumPorts:          countPorts(child),
-			})
-		}
-		ioObjectRelease(child)
+		props := child.Properties()
+		numConfigs, _ := props["bNumConfigurations"].(int64)
+		devs = append(devs, &Node{
+			Properties:        props,
+			ClassName:         child.Class(),
+			Interfaces:        collectInterfaces(child),
+			Children:          walkDevices(child),
+			ConfigDescriptors: readConfigDescriptors(uint32(child), int(numConfigs)),
+			NumPorts:          countPorts(child),
+		})
 	}
 	return devs
 }
 
 // collectInterfaces returns dev's IOUSBHostInterface children.
-func collectInterfaces(dev uint32) []InterfaceNode {
+func collectInterfaces(dev ioreg.Object) []InterfaceNode {
 	var ifaces []InterfaceNode
-	eachChild(dev, kIOServicePlane, func(child uint32) {
-		if ioObjectConformsTo(child, "IOUSBHostInterface") {
-			ifaces = append(ifaces, InterfaceNode{Properties: propsOf(child), DevNodes: devNodes(child)})
+	for child := range dev.Children(ioreg.PlaneService) {
+		if child.ConformsTo("IOUSBHostInterface") {
+			ifaces = append(ifaces, InterfaceNode{Properties: child.Properties(), DevNodes: devNodes(child)})
 		}
-	})
+	}
 	return ifaces
-}
-
-// propsOf reads and decodes an entry's IORegistry properties.
-func propsOf(entry uint32) map[string]any {
-	var dict uintptr
-	if ioRegistryEntryCreateCFProperties(entry, &dict, kCFAllocatorDefault, 0) != kernSuccess || dict == 0 {
-		return map[string]any{}
-	}
-	defer cfRelease(dict)
-	return cfDictToMap(dict)
-}
-
-// classOf returns an entry's IOKit class name.
-func classOf(entry uint32) string {
-	cls := ioObjectCopyClass(entry)
-	if cls == 0 {
-		return ""
-	}
-	defer cfRelease(cls)
-	return cfStringToGo(cls)
 }

@@ -5,18 +5,17 @@ import (
 	"sync"
 
 	"github.com/ebitengine/purego"
+	ioreg "samuelks.com/iokit"
 )
 
 // CoreFoundation run-loop bindings for the async completion path.
 var (
-	cfRunLoopGetCurrent       func() uintptr
-	cfRunLoopRunInMode        func(mode uintptr, seconds float64, returnAfterSourceHandled bool) int32
-	cfRunLoopAddSource        func(rl, source, mode uintptr)
-	cfRunLoopRemoveSource     func(rl, source, mode uintptr)
-	cfRetain                  func(cf uintptr) uintptr
-	cfRunLoopStop             func(rl uintptr)
-	cfRunLoopWakeUp           func(rl uintptr)
-	cfStringCreateWithCString func(alloc uintptr, cStr string, encoding uint32) uintptr
+	cfRunLoopGetCurrent   func() uintptr
+	cfRunLoopRunInMode    func(mode uintptr, seconds float64, returnAfterSourceHandled bool) int32
+	cfRunLoopAddSource    func(rl, source, mode uintptr)
+	cfRunLoopRemoveSource func(rl, source, mode uintptr)
+	cfRunLoopStop         func(rl uintptr)
+	cfRunLoopWakeUp       func(rl uintptr)
 
 	// kCFRunLoopDefaultMode is a CFStringRef for the default run-loop mode. It is
 	// built from the constant's literal value rather than dereferencing the
@@ -31,11 +30,9 @@ func registerAsync(cf uintptr) error {
 	purego.RegisterLibFunc(&cfRunLoopRunInMode, cf, "CFRunLoopRunInMode")
 	purego.RegisterLibFunc(&cfRunLoopAddSource, cf, "CFRunLoopAddSource")
 	purego.RegisterLibFunc(&cfRunLoopRemoveSource, cf, "CFRunLoopRemoveSource")
-	purego.RegisterLibFunc(&cfRetain, cf, "CFRetain")
 	purego.RegisterLibFunc(&cfRunLoopStop, cf, "CFRunLoopStop")
 	purego.RegisterLibFunc(&cfRunLoopWakeUp, cf, "CFRunLoopWakeUp")
-	purego.RegisterLibFunc(&cfStringCreateWithCString, cf, "CFStringCreateWithCString")
-	kCFRunLoopDefaultMode = cfStringCreateWithCString(0, "kCFRunLoopDefaultMode", kCFStringEncodingUTF8)
+	kCFRunLoopDefaultMode = ioreg.CFString("kCFRunLoopDefaultMode")
 	if kCFRunLoopDefaultMode == 0 {
 		return errAsyncMode
 	}
@@ -144,7 +141,7 @@ func (r *runLoop) start(source uintptr) {
 			runtime.LockOSThread()
 			// Retained so the ref stays valid for stop after this thread, which
 			// owns the run loop, has exited and freed it.
-			ref := cfRetain(cfRunLoopGetCurrent())
+			ref := ioreg.CFRetain(cfRunLoopGetCurrent())
 			cfRunLoopAddSource(ref, source, kCFRunLoopDefaultMode)
 			r.mu.Lock()
 			r.ref = ref
@@ -203,7 +200,7 @@ func (r *runLoop) stop() {
 	r.mu.Unlock()
 	<-r.done
 	r.mu.Lock()
-	cfRelease(r.ref)
+	ioreg.CFRelease(r.ref)
 	r.ref = 0
 	r.mu.Unlock()
 }

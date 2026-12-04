@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ebitengine/purego"
+	ioreg "samuelks.com/iokit"
 	"samuelks.com/usb/internal/usberr"
 )
 
@@ -18,8 +19,7 @@ const captureEntitlement = "com.apple.vm.device-access"
 const kIOServiceInteractionAllowed = 1
 
 var (
-	ioRegistryEntryGetRegistryEntryID func(entry uint32, id *uint64) int32
-	ioServiceAuthorize                func(service uint32, options uint32) int32
+	ioServiceAuthorize func(service uint32, options uint32) int32
 
 	secTaskCreateFromSelf          func(alloc uintptr) uintptr
 	secTaskCopyValueForEntitlement func(task, entitlement uintptr, err *uintptr) uintptr
@@ -31,7 +31,6 @@ var (
 // registerCapture binds the functions capture uses. Security.framework is
 // optional: without it no process counts as entitled.
 func registerCapture(io uintptr) {
-	purego.RegisterLibFunc(&ioRegistryEntryGetRegistryEntryID, io, "IORegistryEntryGetRegistryEntryID")
 	purego.RegisterLibFunc(&ioServiceAuthorize, io, "IOServiceAuthorize")
 	sec, err := purego.Dlopen("/System/Library/Frameworks/Security.framework/Security", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 	if err != nil {
@@ -60,15 +59,15 @@ func CaptureAllowed() bool {
 		if task == 0 {
 			return
 		}
-		defer cfRelease(task)
-		key := cfStringCreateWithCString(0, captureEntitlement, kCFStringEncodingUTF8)
-		defer cfRelease(key)
+		defer ioreg.CFRelease(task)
+		key := ioreg.CFString(captureEntitlement)
+		defer ioreg.CFRelease(key)
 		v := secTaskCopyValueForEntitlement(task, key, nil)
 		if v == 0 {
 			return
 		}
-		defer cfRelease(v)
-		b, _ := cfValueToGo(v)
+		defer ioreg.CFRelease(v)
+		b, _ := ioreg.GoValue(v)
 		entitled, _ = b.(bool)
 	})
 	return entitled
@@ -81,17 +80,16 @@ func (d *Device) authorize() error {
 	if svc == 0 {
 		return fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
 	}
-	defer ioObjectRelease(svc)
-	if kr := ioServiceAuthorize(svc, kIOServiceInteractionAllowed); kr != kernSuccess {
+	defer svc.Release()
+	if kr := ioServiceAuthorize(uint32(svc), kIOServiceInteractionAllowed); kr != kernSuccess {
 		return fmt.Errorf("iokit: IOServiceAuthorize failed: %w", ioReturnError(kr))
 	}
 	return nil
 }
 
 // registryEntryID returns entry's registry entry ID, or 0.
-func registryEntryID(entry uint32) uint64 {
-	var id uint64
-	ioRegistryEntryGetRegistryEntryID(entry, &id)
+func registryEntryID(entry ioreg.Object) uint64 {
+	id, _ := entry.EntryID()
 	return id
 }
 
@@ -106,7 +104,7 @@ func AwaitReEnumerated(locationID uint32, oldID uint64, timeout time.Duration) e
 	for {
 		if svc := findServiceByLocationID(locationID); svc != 0 {
 			id := registryEntryID(svc)
-			ioObjectRelease(svc)
+			svc.Release()
 			if id != oldID {
 				return nil
 			}

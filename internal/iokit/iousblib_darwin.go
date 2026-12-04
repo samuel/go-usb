@@ -258,9 +258,9 @@ func OpenDevice(locationID uint32) (*Device, error) {
 	if svc == 0 {
 		return nil, fmt.Errorf("iokit: no USB device with locationID %#x: %w", locationID, usberr.ErrNoDevice)
 	}
-	defer ioObjectRelease(svc)
+	defer svc.Release()
 
-	iface, err := createPluginInterface(svc, cfUSBDeviceUserClient, uuidIOUSBDeviceInterface)
+	iface, err := createPluginInterface(uint32(svc), cfUSBDeviceUserClient, uuidIOUSBDeviceInterface)
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +471,7 @@ func (d *Device) InterfaceOwner(ifaceNum int) (string, error) {
 	if svc == 0 {
 		return "", fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
 	}
-	defer ioObjectRelease(svc)
+	defer svc.Release()
 	for _, in := range collectInterfaces(svc) {
 		if n, ok := in.Properties["bInterfaceNumber"].(int64); ok && n == int64(ifaceNum) {
 			owner, _ := in.Properties["UsbExclusiveOwner"].(string)

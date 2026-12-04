@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"runtime"
 	"unsafe"
+
+	ioreg "samuelks.com/iokit"
 )
 
 // IOUSBInterfaceInterface method indices, from IOUSBLib.h.
@@ -101,15 +103,15 @@ func (d *Device) OpenInterface(number int) (*Interface, error) {
 	if kr != kernSuccess {
 		return nil, fmt.Errorf("iokit: CreateInterfaceIterator failed: %w", ioReturnError(kr))
 	}
-	defer ioObjectRelease(iter)
+	defer ioreg.Object(iter).Release()
 
 	for {
-		svc := ioIteratorNext(iter)
+		svc := ioreg.Object(iter).Next()
 		if svc == 0 {
 			return nil, fmt.Errorf("iokit: interface %d not found", number)
 		}
-		iface, err := createPluginInterface(svc, cfUSBIfaceUserClient, uuidIOUSBInterfaceInterface650)
-		ioObjectRelease(svc)
+		iface, err := createPluginInterface(uint32(svc), cfUSBIfaceUserClient, uuidIOUSBInterfaceInterface650)
+		svc.Release()
 		if err != nil {
 			return nil, err
 		}

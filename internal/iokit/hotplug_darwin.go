@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/ebitengine/purego"
+	ioreg "samuelks.com/iokit"
 )
 
 // IOKit service-notification constants.
@@ -104,12 +105,12 @@ func NewHotplugReader(onArrive, onLeave func(HotplugDevice)) (*HotplugReader, []
 
 	drain := func(iter uint32, emit func(HotplugDevice)) {
 		for {
-			svc := ioIteratorNext(iter)
+			svc := ioreg.Object(iter).Next()
 			if svc == 0 {
 				return
 			}
 			d := hotplugDeviceFromService(svc)
-			ioObjectRelease(svc)
+			svc.Release()
 			emit(d)
 		}
 	}
@@ -117,11 +118,11 @@ func NewHotplugReader(onArrive, onLeave func(HotplugDevice)) (*HotplugReader, []
 	r.rmID = registerHandler(func(iter uint32) { drain(iter, onLeave) })
 
 	// Each registration consumes one matching-dictionary reference.
-	if kr := ioServiceAddMatchingNotification(port, kIOFirstMatchNotification, ioServiceMatching("IOUSBHostDevice"), hpCallbackFunc(), uintptr(r.addID), &r.addIter); kr != kernSuccess {
+	if kr := ioServiceAddMatchingNotification(port, kIOFirstMatchNotification, deviceMatching(), hpCallbackFunc(), uintptr(r.addID), &r.addIter); kr != kernSuccess {
 		_ = r.Stop() // cleanup on the error path
 		return nil, nil, ioReturnError(kr)
 	}
-	if kr := ioServiceAddMatchingNotification(port, kIOTerminatedNotification, ioServiceMatching("IOUSBHostDevice"), hpCallbackFunc(), uintptr(r.rmID), &r.rmIter); kr != kernSuccess {
+	if kr := ioServiceAddMatchingNotification(port, kIOTerminatedNotification, deviceMatching(), hpCallbackFunc(), uintptr(r.rmID), &r.rmIter); kr != kernSuccess {
 		_ = r.Stop() // cleanup on the error path
 		return nil, nil, ioReturnError(kr)
 	}
@@ -130,20 +131,20 @@ func NewHotplugReader(onArrive, onLeave func(HotplugDevice)) (*HotplugReader, []
 	// arms the notification for future arrivals.
 	var existing []HotplugDevice
 	for {
-		svc := ioIteratorNext(r.addIter)
+		svc := ioreg.Object(r.addIter).Next()
 		if svc == 0 {
 			break
 		}
 		existing = append(existing, hotplugDeviceFromService(svc))
-		ioObjectRelease(svc)
+		svc.Release()
 	}
 	// Arm the terminate notification; its iterator starts empty.
 	for {
-		svc := ioIteratorNext(r.rmIter)
+		svc := ioreg.Object(r.rmIter).Next()
 		if svc == 0 {
 			break
 		}
-		ioObjectRelease(svc)
+		svc.Release()
 	}
 
 	r.rl = &runLoop{}
@@ -161,11 +162,11 @@ func (r *HotplugReader) Stop() error {
 	unregisterHandler(r.addID)
 	unregisterHandler(r.rmID)
 	if r.addIter != 0 {
-		ioObjectRelease(r.addIter)
+		ioreg.Object(r.addIter).Release()
 		r.addIter = 0
 	}
 	if r.rmIter != 0 {
-		ioObjectRelease(r.rmIter)
+		ioreg.Object(r.rmIter).Release()
 		r.rmIter = 0
 	}
 	if r.port != 0 {
@@ -175,10 +176,17 @@ func (r *HotplugReader) Stop() error {
 	return nil
 }
 
+// deviceMatching returns a matching dictionary for IOUSBHostDevice, or 0, which
+// makes the registration fail.
+func deviceMatching() uintptr {
+	m, _ := ioreg.ServiceMatching("IOUSBHostDevice", nil)
+	return m
+}
+
 // hotplugDeviceFromService reads identifying properties from an IOUSBHostDevice
 // service, which may already be terminating. Missing properties read as zero.
-func hotplugDeviceFromService(svc uint32) HotplugDevice {
-	p := propsOf(svc)
+func hotplugDeviceFromService(svc ioreg.Object) HotplugDevice {
+	p := svc.Properties()
 	loc := uint32(propI64(p, "locationID"))
 	return HotplugDevice{
 		VendorID:   uint16(propI64(p, "idVendor")),
