@@ -34,10 +34,11 @@ const hwdbNodeHeaderSize = 24
 // padding u16. A v1 entry is just the leading two offsets.
 const hwdbValueEntry2Size = 32
 
-// hwdbQueryBudget bounds the trie nodes one query may visit. A real database
-// needs a tiny fraction of it, but a crafted file whose child edges share
-// subtrees would otherwise make the glob walk take exponential time.
-const hwdbQueryBudget = 1 << 18
+// hwdbQueryBudget bounds the work of one query, counted as the nodes and values
+// visited plus the bytes of the strings read. A real database needs a tiny
+// fraction of it, but a crafted file whose child edges share subtrees would
+// otherwise make the glob walk take exponential time.
+const hwdbQueryBudget = 1 << 20
 
 // hwdbProp is a matched property with the provenance used to order duplicates.
 type hwdbProp struct {
@@ -171,14 +172,15 @@ func (h *HWDB) search(modalias string, props map[string]hwdbProp) {
 
 	off := h.nodesRootOff
 	i := 0
-	for {
+	for budget > 0 {
+		budget--
 		n, ok := h.node(off)
 		if !ok {
 			return
 		}
 		p := 0
 		if n.prefixOff != 0 {
-			prefix := h.str(n.prefixOff)
+			prefix := h.str(n.prefixOff, &budget)
 			for p < len(prefix) {
 				c := prefix[p]
 				if c == '*' || c == '?' || c == '[' {
@@ -201,7 +203,7 @@ func (h *HWDB) search(modalias string, props map[string]hwdbProp) {
 		}
 
 		if i >= len(modalias) {
-			h.addValues(n, props)
+			h.addValues(n, props, &budget)
 			return
 		}
 
@@ -217,7 +219,7 @@ func (h *HWDB) search(modalias string, props map[string]hwdbProp) {
 // fnmatchNode reconstructs the glob pattern stored in the subtree at nodeOff,
 // matches it against search, and collects the values of matching nodes. buf
 // grows by at least one byte per level, so its length cap bounds recursion
-// depth even for a cyclic file, and budget bounds the total nodes visited.
+// depth even for a cyclic file, and budget bounds the total work.
 func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, props map[string]hwdbProp, budget *int) {
 	if len(buf) > 4096 || *budget <= 0 {
 		return
@@ -228,7 +230,7 @@ func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, pro
 		return
 	}
 	if n.prefixOff != 0 {
-		prefix := h.str(n.prefixOff)
+		prefix := h.str(n.prefixOff, budget)
 		if p > len(prefix) {
 			p = len(prefix)
 		}
@@ -243,8 +245,11 @@ func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, pro
 		h.fnmatchNode(childOff, 0, append(buf, ec), search, props, budget)
 	}
 
-	if n.valuesCount > 0 && fnmatch(string(buf), search) {
-		h.addValues(n, props)
+	if n.valuesCount > 0 && *budget > 0 {
+		*budget -= len(buf)
+		if fnmatch(string(buf), search) {
+			h.addValues(n, props, budget)
+		}
 	}
 }
 
@@ -252,18 +257,19 @@ func (h *HWDB) fnmatchNode(nodeOff uint64, p int, buf []byte, search string, pro
 // prefix, which is stripped; keys with any other prefix are reserved and
 // ignored. With v2 entries a duplicate key keeps the higher-precedence value,
 // as sd-hwdb's hwdb_add_property does; with v1 entries the last match wins.
-func (h *HWDB) addValues(n hwdbNode, props map[string]hwdbProp) {
+func (h *HWDB) addValues(n hwdbNode, props map[string]hwdbProp, budget *int) {
 	v2 := h.valueEntrySize >= hwdbValueEntry2Size
-	for v := uint64(0); v < n.valuesCount; v++ {
+	for v := uint64(0); v < n.valuesCount && *budget > 0; v++ {
+		*budget--
 		keyOff, valueOff, ok := h.valueEntry(n, v)
 		if !ok {
 			return
 		}
-		key := h.str(keyOff)
+		key := h.str(keyOff, budget)
 		if len(key) == 0 || key[0] != ' ' {
 			continue
 		}
-		prop := hwdbProp{value: h.str(valueOff)}
+		prop := hwdbProp{value: h.str(valueOff, budget)}
 		if v2 {
 			if prop.filenameOff, prop.lineNumber, prop.filePriority, ok = h.valueEntry2(n, v); !ok {
 				return
@@ -364,15 +370,16 @@ func (h *HWDB) childLookup(n hwdbNode, c byte) (uint64, bool) {
 }
 
 // str returns the NUL-terminated string at the absolute offset off, or "" if off
-// is out of range.
-func (h *HWDB) str(off uint64) string {
+// is out of range, and charges its length to budget.
+func (h *HWDB) str(off uint64, budget *int) string {
 	if off >= uint64(len(h.data)) {
 		return ""
 	}
 	b := h.data[off:]
 	if before, _, ok := bytes.Cut(b, []byte{0}); ok {
-		return string(before)
+		b = before
 	}
+	*budget -= len(b)
 	return string(b)
 }
 

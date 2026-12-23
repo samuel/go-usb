@@ -1,6 +1,7 @@
 package usbids
 
 import (
+	"bytes"
 	"encoding/binary"
 	"slices"
 	"testing"
@@ -308,18 +309,18 @@ func TestHWDBFilePriority(t *testing.T) {
 	}
 }
 
-// TestHWDBQueryBudget feeds a crafted file in which every node's two child
-// edges point at the same next node. The glob walk would visit 2^depth paths;
-// the per-query budget must cut it off promptly.
-func TestHWDBQueryBudget(t *testing.T) {
+// sharedSubtreeHWDB builds a crafted image in which both child edges of every
+// node point at the same next node, so a glob walk has 2^depth paths. The last
+// node has the given number of values, all sharing one string of valueLen bytes.
+func sharedSubtreeHWDB(depth, values, valueLen int) []byte {
 	const (
 		headerSize = 80
 		nodeHdr    = 24
 		childSize  = 16
-		depth      = 64
+		valueSize  = 16
 	)
-	// Node 0 is the root, with one '*' edge to node 1. Nodes 1..depth each have
-	// 'a' and 'b' edges to the next node; the last has one value.
+	// Node 0 is the root, with one '*' edge to node 1. Nodes 1..depth-1 each
+	// have two edges to the next node.
 	nodeSize := func(i int) int {
 		switch {
 		case i == 0:
@@ -327,7 +328,7 @@ func TestHWDBQueryBudget(t *testing.T) {
 		case i < depth:
 			return nodeHdr + 2*childSize
 		default:
-			return nodeHdr + 16
+			return nodeHdr + values*valueSize
 		}
 	}
 	offs := make([]uint64, depth+1)
@@ -336,19 +337,19 @@ func TestHWDBQueryBudget(t *testing.T) {
 		offs[i] = cursor
 		cursor += uint64(nodeSize(i))
 	}
-	strings := cursor
-	data := make([]byte, cursor)
-	data = append(data, 0)                                         // "" at strings
-	data = append(data, " ID_VENDOR_FROM_DATABASE\x00slow\x00"...) // key, value
-	keyOff, valOff := strings+1, strings+1+uint64(len(" ID_VENDOR_FROM_DATABASE"))+1
+	const key = " ID_VENDOR_FROM_DATABASE"
+	emptyOff := cursor
+	keyOff := emptyOff + 1
+	valOff := keyOff + uint64(len(key)) + 1
+	data := slices.Concat(make([]byte, cursor+1), []byte(key), []byte{0}, bytes.Repeat([]byte{'x'}, valueLen), []byte{0})
 
 	copy(data, hwdbSignature)
 	binary.LittleEndian.PutUint64(data[32:], nodeHdr)
 	binary.LittleEndian.PutUint64(data[40:], childSize)
-	binary.LittleEndian.PutUint64(data[48:], 16)
+	binary.LittleEndian.PutUint64(data[48:], valueSize)
 	binary.LittleEndian.PutUint64(data[56:], headerSize)
 	for i, off := range offs {
-		binary.LittleEndian.PutUint64(data[off:], strings) // empty prefix
+		binary.LittleEndian.PutUint64(data[off:], emptyOff)
 		p := off + nodeHdr
 		switch {
 		case i == 0:
@@ -357,25 +358,43 @@ func TestHWDBQueryBudget(t *testing.T) {
 			binary.LittleEndian.PutUint64(data[p+8:], offs[1])
 		case i < depth:
 			data[off+8] = 2
-			for j, c := range []byte{'a', 'b'} {
+			for j, c := range []byte{'*', '?'} {
 				e := p + uint64(j)*childSize
 				data[e] = c
 				binary.LittleEndian.PutUint64(data[e+8:], offs[i+1])
 			}
 		default:
-			binary.LittleEndian.PutUint64(data[off+16:], 1)
-			binary.LittleEndian.PutUint64(data[p:], keyOff)
-			binary.LittleEndian.PutUint64(data[p+8:], valOff)
+			binary.LittleEndian.PutUint64(data[off+16:], uint64(values))
+			for v := range uint64(values) {
+				binary.LittleEndian.PutUint64(data[p+v*valueSize:], keyOff)
+				binary.LittleEndian.PutUint64(data[p+v*valueSize+8:], valOff)
+			}
 		}
 	}
+	return data
+}
 
-	h, err := ParseHWDB(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	_ = h.Lookup("usb:v1D6B")
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("Lookup took %v on a crafted file; the query budget did not bound it", elapsed)
+// TestHWDBQueryBudget checks that the per-query budget cuts off lookups in
+// crafted files that would otherwise repeat work exponentially.
+func TestHWDBQueryBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name                    string
+		depth, values, valueLen int
+	}{
+		{"nodes", 64, 1, 4},
+		{"values", 16, 1024, 4},
+		{"strings", 16, 16, 1 << 16},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, err := ParseHWDB(sharedSubtreeHWDB(tt.depth, tt.values, tt.valueLen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			h.Lookup("usb:v1D6Bp0002d0510")
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Errorf("Lookup took %v", elapsed)
+			}
+		})
 	}
 }
