@@ -1,5 +1,3 @@
-//go:build freebsd
-
 // Package ugen is the FreeBSD kernel I/O backend for the parent usb package, a
 // thin layer over the ugen(4) device nodes /dev/ugenB.D and the ioctls of
 // <dev/usb/usb_ioctl.h>.

@@ -522,9 +522,12 @@ Unit tests run without hardware:
 - The low-level `usbfs` and `ugen` packages swap their ioctl seams for fake
   kernels that check request-building and drive the asynchronous engines.
 - Enumeration is tested against in-memory and on-disk sysfs trees.
+- The parsers of device and file data (descriptors, strings, BOS, `usb.ids`,
+  hwdb, and FreeBSD's device events) have fuzz targets.
 
 ```bash
 go test ./...
+go test -run '^$' -fuzz FuzzDecodeDescriptor -fuzztime 30s -fuzzminimizetime 1s .
 ```
 
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet` (with and without `usbhw`),

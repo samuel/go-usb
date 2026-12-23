@@ -3,49 +3,12 @@
 package ugen
 
 import (
-	"maps"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-const attachEvent = "!system=USB subsystem=DEVICE type=ATTACH ugen=ugen0.2 cdev=ugen0.2 vendor=0x0627 product=0x0001 devclass=0x00 " +
-	`devsubclass=0x00 sernum="68284-0000:00:02.0-1" release=0x0000 mode=host port=5 parent=ugen0.1` + "\n"
-
-func TestParseEvent(t *testing.T) {
-	tests := []struct {
-		name, in string
-		want     map[string]string // nil if not a USB notification
-	}{
-		{"attach", attachEvent, map[string]string{
-			"system": "USB", "subsystem": "DEVICE", "type": "ATTACH", "ugen": "ugen0.2", "cdev": "ugen0.2",
-			"vendor": "0x0627", "product": "0x0001", "devclass": "0x00", "devsubclass": "0x00",
-			"sernum": "68284-0000:00:02.0-1", "release": "0x0000", "mode": "host", "port": "5", "parent": "ugen0.1",
-		}},
-		{"escaped quotes", `!system=USB sernum="a \"b\" \\ c=d" port=1`, map[string]string{"system": "USB", "sernum": `a "b" \ c=d`, "port": "1"}},
-		{"empty values", `!system=USB sernum="" ugen= port=1`, map[string]string{"system": "USB", "sernum": "", "ugen": "", "port": "1"}},
-		{"NUL terminated", "!system=USB type=DETACH\n\x00", map[string]string{"system": "USB", "type": "DETACH"}},
-		{"unterminated quote", `!system=USB sernum="abc`, map[string]string{"system": "USB", "sernum": "abc"}},
-		{"trailing backslash", `!system=USB sernum="abc\`, map[string]string{"system": "USB", "sernum": `abc\`}},
-		{"other system", "!system=DEVFS subsystem=CDEV type=CREATE cdev=ugen0.2\n", nil},
-		{"driver attach", "+umass0 at bus=0 hubaddr=1 on uhub0\n", nil},
-		{"nomatch", "? at bus=0 on uhub0\n", nil},
-		{"empty", "", nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := parseEvent(tt.in)
-			if ok != (tt.want != nil) {
-				t.Fatalf("ok = %v", ok)
-			}
-			if ok && !maps.Equal(got, tt.want) {
-				t.Errorf("got  %q\nwant %q", got, tt.want)
-			}
-		})
-	}
-}
 
 // setEventPaths points the reader at sources in a temporary directory.
 func setEventPaths(t *testing.T) {

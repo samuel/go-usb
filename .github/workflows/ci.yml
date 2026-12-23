@@ -75,12 +75,13 @@ jobs:
 
       - name: fuzz (30s per target)
         # Runs every Fuzz target, one at a time, since go test -fuzz takes a
-        # single target per package.
+        # single target per package. Minimizing an input may take 60s by default,
+        # which would use up the run.
         run: |
           for pkg in $(go list ./...); do
             for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
               echo "$pkg $target"
-              go test -run '^$' -fuzz "^$target\$" -fuzztime 30s "$pkg"
+              go test -run '^$' -fuzz "^$target\$" -fuzztime 30s -fuzzminimizetime 1s "$pkg"
             done
           done
 
