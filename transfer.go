@@ -20,8 +20,10 @@ const (
 	// TransferError means the transfer failed for an unspecified reason.
 	TransferError
 	// TransferTimedOut means IOKit timed the transfer out; macOS control
-	// transfers set that timeout from the ctx deadline. Linux does not report
-	// it: a transfer ended by its ctx reports TransferCancelled.
+	// transfers set that timeout from the ctx deadline. On FreeBSD the kernel
+	// reports it for isochronous transfers ended by the cancellation of another.
+	// Linux does not report it: a transfer ended by its ctx reports
+	// TransferCancelled.
 	TransferTimedOut
 	// TransferCancelled means the transfer was cancelled.
 	TransferCancelled
@@ -72,7 +74,8 @@ type IsoPacket struct {
 }
 
 // Errors a transfer or device operation may report, on every platform. Each
-// is matched with errors.Is; on Linux the underlying errno matches too.
+// is matched with errors.Is; on Linux and FreeBSD the underlying errno of a
+// failed system call matches too.
 var (
 	// ErrNoDevice means the device was disconnected.
 	ErrNoDevice = usberr.ErrNoDevice

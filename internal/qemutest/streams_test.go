@@ -1,9 +1,11 @@
-//go:build usbhw && linux
+//go:build usbhw && (linux || freebsd)
 
 package qemutest
 
 import (
 	"context"
+	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +78,7 @@ func TestBulkStreams(t *testing.T) {
 		t.Fatalf("ClaimInterface(%d): %v", alt.InterfaceNumber, err)
 	}
 
+	enableStreams(t)
 	const wantStreams = 16
 	n, err := h.AllocStreams(wantStreams, streamEps)
 	if err != nil {
@@ -111,5 +114,88 @@ func TestBulkStreams(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for cancelled stream URB")
+	}
+}
+
+// uasPipes returns the interface's endpoints by UAS pipe ID, from the Pipe Usage
+// class descriptor that follows each endpoint descriptor.
+func uasPipes(alt *usb.InterfaceDescriptor) map[byte]int {
+	pipes := map[byte]int{}
+	for _, ep := range alt.Endpoints {
+		if x := ep.Extra; len(x) >= 4 && x[1] == 0x24 {
+			pipes[x[2]] = int(ep.EndpointAddress)
+		}
+	}
+	return pipes
+}
+
+// TestUASInquiry runs a SCSI INQUIRY over UAS, whose status and data phases
+// travel on the bulk stream numbered after the command's tag.
+func TestUASInquiry(t *testing.T) {
+	requireStreamIO(t)
+	dev := requireDevice(t, "usb-uas (bulk streams) device", func(d *usb.Device) bool {
+		_, ok := uasInterface(d)
+		return openable(d) && ok
+	})
+	alt, _ := uasInterface(dev)
+	const (
+		commandPipe = 1
+		statusPipe  = 2
+		dataInPipe  = 3
+	)
+	pipes := uasPipes(alt)
+	if len(pipes) < 3 {
+		t.Fatalf("UAS pipes = %v", pipes)
+	}
+	h, err := dev.Open(usb.WithAutoDetachKernelDriver())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.ClaimInterface(ctx, int(alt.InterfaceNumber)); err != nil {
+		t.Fatalf("ClaimInterface: %v", err)
+	}
+	enableStreams(t)
+	if err := h.SetInterfaceAltSetting(ctx, int(alt.InterfaceNumber), int(alt.AlternateSetting)); err != nil {
+		t.Fatalf("SetInterfaceAltSetting: %v", err)
+	}
+	streamEps := []int{pipes[statusPipe], pipes[dataInPipe]}
+	if _, err := h.AllocStreams(4, streamEps); err != nil {
+		t.Fatalf("AllocStreams: %v", err)
+	}
+	t.Cleanup(func() { _ = h.FreeStreams(streamEps) })
+
+	for tag := uint16(1); tag <= 3; tag++ {
+		status, data := make([]byte, 128), make([]byte, 36)
+		statusTr, err := h.SubmitBulkStream(pipes[statusPipe], usb.DirectionIn, uint32(tag), status)
+		if err != nil {
+			t.Fatalf("submit status: %v", err)
+		}
+		dataTr, err := h.SubmitBulkStream(pipes[dataInPipe], usb.DirectionIn, uint32(tag), data)
+		if err != nil {
+			t.Fatalf("submit data: %v", err)
+		}
+		cmd := make([]byte, 32)
+		cmd[0] = 0x01 // COMMAND IU
+		binary.BigEndian.PutUint16(cmd[2:], tag)
+		copy(cmd[16:], []byte{0x12, 0, 0, 0, byte(len(data)), 0}) // INQUIRY
+		if _, err := h.BulkTransfer(ctx, pipes[commandPipe], usb.DirectionOut, cmd); err != nil {
+			t.Fatalf("send command: %v", err)
+		}
+		if n, err := dataTr.Wait(ctx); err != nil || n != len(data) {
+			t.Fatalf("tag %d data = (%d, %v)", tag, n, err)
+		}
+		n, err := statusTr.Wait(ctx)
+		if err != nil || n < 8 {
+			t.Fatalf("tag %d status = (%d, %v)", tag, n, err)
+		}
+		if status[0] != 0x03 || binary.BigEndian.Uint16(status[2:]) != tag || status[6] != 0 {
+			t.Errorf("tag %d SENSE IU = % x, want GOOD", tag, status[:n])
+		}
+		if vendor := strings.TrimSpace(string(data[8:16])); vendor != "QEMU" {
+			t.Errorf("tag %d INQUIRY vendor = %q", tag, vendor)
+		}
 	}
 }

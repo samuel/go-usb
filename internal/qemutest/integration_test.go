@@ -1,7 +1,7 @@
-//go:build usbhw && linux
+//go:build usbhw && (linux || freebsd)
 
 // These tests drive the real kernel USB stack against emulated devices under the
-// qemu-test tool, a go test -exec wrapper that boots a Linux VM with
+// qemu-test tool, a go test -exec wrapper that boots a Linux or FreeBSD VM with
 // QEMU-emulated USB controllers and devices and runs the test binary as root:
 //
 //	qemu-test test -module xhci_pci -module usbhid \
@@ -14,12 +14,8 @@
 package qemutest
 
 import (
-	"bufio"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +41,7 @@ const (
 // enumeration is unavailable.
 func enumerate(t *testing.T) []*usb.Device {
 	t.Helper()
+	settleBus(t)
 	c := usb.NewContext()
 	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -137,31 +134,6 @@ func interfaceWithEndpoint(d *usb.Device, class, xferType byte, dir usb.Directio
 	return 0, nil, nil, false
 }
 
-// logKernelUSBConfig dumps the kernel's USB config, where /proc/config.gz exposes
-// it, so a missing class driver is easy to diagnose.
-func logKernelUSBConfig(t *testing.T) {
-	t.Helper()
-	f, err := os.Open("/proc/config.gz")
-	if err != nil {
-		t.Logf("kernel config unavailable: %v", err)
-		return
-	}
-	defer func() { _ = f.Close() }()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		t.Logf("kernel config gunzip: %v", err)
-		return
-	}
-	defer func() { _ = gz.Close() }()
-	sc := bufio.NewScanner(gz)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "CONFIG_USB") || strings.Contains(line, "XHCI") || strings.Contains(line, "SND_USB") || strings.Contains(line, "UAS") {
-			t.Logf("kernel: %s", line)
-		}
-	}
-}
-
 // TestEnumerateTopology checks that the bus enumerates into a tree with at least
 // one root hub and parsed descriptors, logging the topology and kernel USB config
 // as a capability probe.
@@ -184,7 +156,7 @@ func TestEnumerateTopology(t *testing.T) {
 	if rootHubs == 0 {
 		t.Error("expected at least one root hub (HostControllerDriver set); is qemu-xhci attached?")
 	}
-	logKernelUSBConfig(t)
+	logKernelConfig(t)
 }
 
 // TestOpenAndQuery opens a real device through the ioctl layer and reads its
@@ -268,7 +240,7 @@ func TestStringDescriptors(t *testing.T) {
 		t.Error("ProductString empty despite a non-zero product string index")
 	}
 	if dev.Product != "" && product != dev.Product {
-		t.Errorf("ProductString = %q, sysfs Product = %q", product, dev.Product)
+		t.Errorf("ProductString = %q, enumerated Product = %q", product, dev.Product)
 	}
 	t.Logf("product=%q", product)
 }

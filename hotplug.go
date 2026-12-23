@@ -4,7 +4,8 @@ import "errors"
 
 // ErrHotplugUnsupported is returned by HotplugEvents when the process may not
 // receive hotplug events, such as on Linux in a sandbox that forbids joining the
-// kernel's uevent netlink group. It wraps the underlying error.
+// kernel's uevent netlink group, or on FreeBSD when devd is not running and
+// /dev/devctl cannot be opened. It wraps the underlying error.
 var ErrHotplugUnsupported = errors.New("usb: hotplug unsupported")
 
 // HotplugEventType distinguishes device arrival, removal, and lost events.
@@ -44,8 +45,8 @@ type HotplugEvent struct {
 	Class     uint8 // bDeviceClass
 	BusNum    int
 	DevNum    int
-	// Path is the device node path, e.g. /dev/bus/usb/001/003 on Linux, or
-	// iokit://<locationID> on macOS.
+	// Path is the device node path, e.g. /dev/bus/usb/001/003 on Linux or
+	// /dev/ugen0.3 on FreeBSD, or iokit://<locationID> on macOS.
 	Path string
 }
 

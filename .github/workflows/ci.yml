@@ -56,6 +56,23 @@ jobs:
             GOOS=darwin GOARCH=$arch go vet -tags usbhw ./...
           done
 
+      - name: cross-compile (FreeBSD)
+        # Compiling the tests checks the ABI golden values of each arch.
+        run: |
+          for arch in amd64 arm64 386 arm riscv64; do
+            for tags in "" usbhw; do
+              echo "GOOS=freebsd GOARCH=$arch tags=[$tags]"
+              GOOS=freebsd GOARCH=$arch go build -tags "$tags" ./...
+              GOOS=freebsd GOARCH=$arch go vet -tags "$tags" ./...
+              GOOS=freebsd GOARCH=$arch go test -tags "$tags" -c -o "$RUNNER_TEMP/test-freebsd-$arch/" ./... > /dev/null
+            done
+          done
+
+      - name: FreeBSD ABI golden files match the headers
+        run: |
+          GOOS=freebsd go generate ./internal/ugen
+          git diff --exit-code -- internal/ugen
+
       - name: fuzz (30s per target)
         # Runs every Fuzz target, one at a time, since go test -fuzz takes a
         # single target per package.
@@ -100,11 +117,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-      - name: golangci-lint (Linux and macOS, with and without usbhw)
+      - name: golangci-lint (Linux, macOS, and FreeBSD, with and without usbhw)
         run: |
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
           lint="$(go env GOPATH)/bin/golangci-lint"
-          for goos in linux darwin; do
+          for goos in linux darwin freebsd; do
             for tags in "" usbhw; do
               echo "GOOS=$goos tags=[$tags]"
               GOOS=$goos "$lint" run --build-tags "$tags" ./...
@@ -137,3 +154,32 @@ jobs:
 
       - name: Run usbhw suite
         run: ./run-qemu-tests.sh -kvm on -- -timeout 5m
+
+  # The unit tests and the usbhw suite on a FreeBSD guest.
+  qemu-freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+
+      - name: Install qemu-test
+        run: go install samuelks.com/qemu-test@latest
+
+      - name: Run unit tests
+        run: qemu-test test -os freebsd -kvm on -- -timeout 5m ./...
+
+      - name: Run usbhw suite
+        run: ./run-qemu-tests.sh -os freebsd -kvm on -- -timeout 5m

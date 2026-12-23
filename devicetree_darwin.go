@@ -73,14 +73,7 @@ func buildDevice(n *iokit.Node, busNum int) *Device {
 	d.Descriptor = buildDescriptor(p, n.ConfigDescriptors)
 	active, _ := d.ConfigDescriptorByValue(uint8(propInt(p, "kUSBCurrentConfiguration")))
 	if active != nil {
-		// bMaxPower is in 8mA units at SuperSpeed and above, 2mA below.
-		unit := 2
-		if propInt(p, "Device Speed") >= 3 {
-			unit = 8
-		}
-		d.MaxPowerMilliAmps = int(active.MaxPower) * unit
-		d.MaxPower = fmt.Sprintf("%dmA", d.MaxPowerMilliAmps)
-		d.NumInterfaces = int(active.NumInterfaces)
+		setActiveConfig(d, active, propInt(p, "Device Speed") >= 3)
 	}
 	for _, in := range n.Interfaces {
 		d.Interfaces = append(d.Interfaces, buildInterface(in, active))
@@ -142,22 +135,10 @@ func buildInterface(n iokit.InterfaceNode, active *ConfigurationDescriptor) *Int
 		DevNodes:     n.DevNodes,
 	}
 	if alt := altSetting(active, in.Number, propInt(p, "bAlternateSetting")); alt != nil {
-		for _, ep := range alt.Endpoints {
-			in.Endpoints = append(in.Endpoints, &Endpoint{
-				Address:       ep.EndpointAddress,
-				Attributes:    ep.Attributes,
-				MaxPacketSize: ep.MaxPacketSize,
-				Interval:      ep.Interval,
-				Type:          endpointTypeNames[ep.Attributes&0x03],
-			})
-		}
+		in.Endpoints = endpointsOf(alt)
 	}
 	return in
 }
-
-// endpointTypeNames maps bmAttributes' transfer type bits to the names sysfs
-// uses.
-var endpointTypeNames = [4]string{"Control", "Isoc", "Bulk", "Interrupt"}
 
 // altSetting returns the given alternate setting of an interface in cfg, or nil.
 func altSetting(cfg *ConfigurationDescriptor, number, alt int) *InterfaceDescriptor {
@@ -206,15 +187,6 @@ func portFromLocationID(loc uint32) int {
 		}
 	}
 	return port
-}
-
-// bcdToVersion formats a bcdUSB value such as 0x0210 as "2.10", or "" when the
-// value is absent.
-func bcdToVersion(bcd int) string {
-	if bcd == 0 {
-		return ""
-	}
-	return fmt.Sprintf("%x.%02x", (bcd>>8)&0xff, bcd&0xff)
 }
 
 func propInt64(p map[string]any, key string) int64 {

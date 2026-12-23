@@ -56,11 +56,13 @@ func (c *Context) Close() error {
 
 // HotplugEvents returns a channel that receives device arrival and removal
 // events. The first call starts background monitoring. It needs no special
-// privileges; it returns ErrHotplugUnsupported where the platform refuses it.
+// privileges, except on FreeBSD without devd; it returns ErrHotplugUnsupported
+// where the platform refuses it.
 //
 // Only events occurring after the call are delivered; devices already present
 // are not replayed. When events are lost, because the subscriber did not keep up
-// or (on Linux) the kernel's netlink buffer overflowed, the channel receives a
+// the kernel's netlink buffer overflowed (Linux), or the connection to devd was
+// lost and again when it is restored (FreeBSD), the channel receives a
 // HotplugEventsLost event once there is room; re-enumerate then to resync.
 // Context.Close closes the channel.
 //
@@ -68,6 +70,10 @@ func (c *Context) Close() error {
 // be before udev has created its /dev/bus/usb node or set the node's
 // permissions, so an immediate Open may fail with ErrNoDevice or ErrAccess.
 // Retry the Open briefly in that case.
+//
+// On FreeBSD the events come from devd. Where devd is not running they are read
+// from /dev/devctl, which needs root and allows one reader, so devd cannot start
+// until Context.Close.
 func (c *Context) HotplugEvents() (<-chan HotplugEvent, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

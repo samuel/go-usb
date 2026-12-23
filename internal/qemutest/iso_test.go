@@ -1,4 +1,4 @@
-//go:build usbhw && linux
+//go:build usbhw && (linux || freebsd)
 
 package qemutest
 

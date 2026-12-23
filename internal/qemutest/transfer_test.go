@@ -1,4 +1,4 @@
-//go:build usbhw && linux
+//go:build usbhw && (linux || freebsd)
 
 package qemutest
 
@@ -160,6 +160,22 @@ func makeCBW(tag, dataLen uint32, dataIn bool, cb []byte) []byte {
 	return b
 }
 
+// resetBulkOnly runs a Bulk-Only Transport reset recovery, since detaching the
+// kernel's driver can interrupt a command it was running.
+func resetBulkOnly(t *testing.T, h *usb.DeviceHandle, iface, in, out int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.ControlTransfer(ctx, 0x21, 0xff, 0, uint16(iface), nil); err != nil {
+		t.Fatalf("Bulk-Only reset: %v", err)
+	}
+	for _, ep := range []int{in, out} {
+		if err := h.ClearHalt(ctx, ep); err != nil {
+			t.Fatalf("ClearHalt(%#x): %v", ep, err)
+		}
+	}
+}
+
 // TestBulkRoundTrip drives a real bulk IN and OUT round trip against an emulated
 // mass-storage device by running a SCSI INQUIRY over Bulk-Only Transport, both
 // synchronously and asynchronously.
@@ -184,6 +200,8 @@ func TestBulkRoundTrip(t *testing.T) {
 	if err := h.ClaimInterface(context.Background(), ifaceNum); err != nil {
 		t.Fatalf("ClaimInterface(%d): %v", ifaceNum, err)
 	}
+
+	resetBulkOnly(t, h, ifaceNum, int(epIn.EndpointAddress), int(epOut.EndpointAddress))
 
 	for _, async := range []bool{false, true} {
 		mode := "sync"

@@ -6,25 +6,27 @@
 A pure-Go USB library (**no cgo, no libusb dependency**). It provides the
 capability set of [libusb](https://libusb.info/): device enumeration,
 descriptors, synchronous and asynchronous transfers, isochronous transfers, USB 3
-bulk streams, hotplug, and device management, on **Linux** and **macOS** with the
-same API. On Linux it is built directly on sysfs and the usbfs ioctl interface;
-on macOS it uses IOKit, called at runtime through
-[purego](https://github.com/ebitengine/purego), so the build stays cgo-free on
-both.
+bulk streams, hotplug, and device management, on **Linux**, **macOS**, and
+**FreeBSD** with the same API. On Linux it is built directly on sysfs and the
+usbfs ioctl interface, and on FreeBSD on the ioctls of the `ugen(4)` device
+nodes. On macOS it uses IOKit, called at runtime through
+[purego](https://github.com/ebitengine/purego), so the build stays cgo-free
+everywhere.
 
-A few features differ on macOS; see [macOS notes](#macos).
+A few features differ on macOS and FreeBSD; see [macOS notes](#macos) and
+[FreeBSD notes](#freebsd).
 
 Beyond the transfers it offers lsusb-style enumeration and naming (endpoints,
 associated device nodes, power/wakeup, qualified `usb.ids` class names, with a udev
 hwdb name fallback when `usb.ids` is absent), buffer pooling and zero-copy DMA
-buffers (Linux), and typed errors shared by both platforms.
+buffers (Linux), and typed errors shared by all platforms.
 
 ## Feature parity with libusb
 
 | libusb capability | go-usb |
 | --- | --- |
 | Context init / teardown | `NewContext`, `Context.Close` |
-| Enumerate devices | `Context.EnumerateDevices` (sysfs on Linux, IOKit registry on macOS) |
+| Enumerate devices | `Context.EnumerateDevices` (sysfs on Linux, IOKit registry on macOS, `ugen(4)` nodes on FreeBSD) |
 | Open device | `Context.OpenDeviceWithVIDPID`, `(*Device).Open` |
 | Device/config/interface/endpoint descriptors | parsed `Device.Descriptor` tree; `ConfigDescriptor`, `ActiveConfigDescriptor` |
 | String descriptors | `StringDescriptor(ASCII)`, `Manufacturer/Product/SerialNumberString` |
@@ -43,14 +45,15 @@ buffers (Linux), and typed errors shared by both platforms.
 | Hub port claim/release, connect/port info | `ClaimPort`, `ReleasePort`, `ConnectInfo`, `HubPortInfo` |
 | Drop privileges | `DropPrivileges` |
 | Speed / capabilities | `Speed`, `Capabilities` |
-| Hotplug notification | `Context.HotplugEvents` (netlink uevents on Linux, no libudev; IOKit notifications on macOS) |
+| Hotplug notification | `Context.HotplugEvents` (netlink uevents on Linux, no libudev; IOKit notifications on macOS; devd or `/dev/devctl` on FreeBSD) |
 | Zero-copy DMA buffers (`libusb_dev_mem_alloc`) | `AllocDMABuffer`, `FreeDMABuffer` |
 | Bus / port / parent topology | `Device.BusNum`/`DevNum`/`Port`/`Children`, `cmd/lsusb -t` |
 | Vendor/product/class names | `usbids` package: `LoadIDs` (`usb.ids`) + `LoadHWDB` (udev hwdb fallback), `(*IDs).ClassName`; `(*Device).Name(sources...)` |
 | macOS backend | ◑ same API as Linux, with the exceptions in [macOS notes](#macos) |
+| FreeBSD backend | ◑ same API as Linux, with the exceptions in [FreeBSD notes](#freebsd) |
 | Windows backend | ✗ (the OS backend is isolated; see `doc.go`) |
 | `/dev/bus/usb` enumeration fallback | ✗ sysfs only |
-| Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (Linux errno still matches) |
+| Typed error codes | ✓ `ErrNoDevice`, `ErrTimeout`, `ErrBusy`, `ErrAccess`, `ErrTransferStall`, … (the Linux or FreeBSD errno still matches) |
 
 ## Requirements
 
@@ -65,6 +68,10 @@ buffers (Linux), and typed errors shared by both platforms.
   [purego](https://github.com/ebitengine/purego). Enumeration and opening a
   device need no special permissions; detaching kernel drivers needs root (see
   below).
+- **FreeBSD:** tested on FreeBSD 15, on amd64 and arm64. Listing and opening
+  devices needs read/write access to the `/dev/usb/*` nodes, which by default
+  only root and the `operator` group have. Detaching kernel drivers and resetting
+  a device need root.
 
 ### macOS
 
@@ -99,6 +106,37 @@ differences:
   run concurrently. `Close`, `ReleaseInterface`, and `Reset` complete the
   affected in-flight transfers before returning, and `SetConfiguration` refuses
   while any interface is claimed.
+
+### FreeBSD
+
+The handle has every Linux method. The differences:
+
+- **Unsupported methods.** `ClaimPort`, `ReleasePort`, `DropPrivileges`,
+  `AllocDMABuffer`, and `FreeDMABuffer` return an error wrapping
+  `usb.ErrUnsupported`. `Capabilities` reports only `CapNoPacketSizeLim`.
+- **Claims are not exclusive.** The kernel has no notion of a claimed interface.
+  `ClaimInterface` fails with `usb.ErrBusy` when a kernel driver is attached, but
+  nothing keeps another process from using the interface. A driver that uses
+  several interfaces, such as `uaudio`, is reported only on the first one.
+- **Reattaching drivers.** `AttachKernelDriver` and `Close` reselect the
+  interface's alternate setting, which makes the kernel look for a driver. For the
+  first interface of a configuration, that and `SetInterfaceAltSetting` cancel
+  every transfer in flight on the handle, which the kernel requires.
+- **Cancelled and failed transfers report no data.** The kernel does not say how
+  much was transferred. Bulk transfers over 64 KiB run as consecutive 64 KiB
+  pieces, and report the pieces that finished.
+- **Isochronous transfers** hold at most 120 packets at low and full speed and 960
+  above. The kernel reports a length for each packet, but one status for the whole
+  transfer.
+- **Bulk streams** are off in the kernel by default, and `AllocStreams` then fails
+  with `usb.ErrUnsupported`. The `hw.usb.xhci.streams=1` sysctl turns them on.
+  Stream transfers are unverified: they do not run on QEMU's xHCI controller, and
+  have not been tried on hardware.
+- **Enumeration** leaves `Wakeup` empty, and `DevNodes` does not list disks.
+- **Hotplug** events come from devd. Without devd they are read from
+  `/dev/devctl`, which needs root and keeps devd from starting meanwhile.
+
+The backend has been tested only on QEMU's emulated devices, not on hardware.
 
 ## Install
 
@@ -142,7 +180,9 @@ the descriptor tree comes from the registry's device-descriptor properties plus
 the configuration descriptors IOKit caches (no I/O to the device), `Driver` is
 the client holding the interface open (a driver, or `pid N, name` for a user
 process), and `DevNodes` are BSD names (`disk4`, `en8`) and serial devices
-(`cu.usbmodem1101`). `cmd/lsusb -v` renders the full tree.
+(`cu.usbmodem1101`). On FreeBSD they come from the descriptors and the device
+tree in sysctl, with `Driver` names such as `umass0`. `cmd/lsusb -v` renders the
+full tree.
 
 `Name` builds a "vendor product" display name the way usbutils does. The vendor
 and the product are each taken from the first `NameSource` that knows them (both
@@ -217,7 +257,8 @@ Failures match the same sentinels with `errors.Is` on every platform:
 | `ErrHandleClosed` | the handle was closed, including transfers that `Close` ended |
 | `context.Canceled` / `DeadlineExceeded` | the transfer's `ctx` ended it |
 
-On Linux the kernel's errno is wrapped too, so `errors.Is(err, unix.EPIPE)` still
+On Linux and FreeBSD the errno of a failed system call is wrapped too, so on
+Linux `errors.Is(err, unix.EPIPE)` still
 works. `Close` after an unplug returns nil. `Transfer.Status` is
 `TransferPending` until the transfer completes.
 
@@ -257,7 +298,7 @@ t.Cancel()
 By default a short IN transfer succeeds with fewer bytes. Pass
 `usb.WithShortNotOK()` to `SubmitBulk`/`SubmitInterrupt` to have it complete with
 `TransferShort` and `ErrShortTransfer` instead (on Linux the kernel's
-`USBDEVFS_URB_SHORT_NOT_OK`; on macOS it is checked on completion). `Result`
+`USBDEVFS_URB_SHORT_NOT_OK`; elsewhere it is checked on completion). `Result`
 still reports the bytes received.
 
 ### Isochronous transfers and bulk streams
@@ -357,9 +398,10 @@ h.DropPrivileges(ctx, 1<<0)
 ```
 
 `Capabilities` returns a mask of the `Cap*` constants (the usbfs
-`USBDEVFS_CAP_*` bits). On macOS, `ClaimPort`, `ReleasePort`, and
-`DropPrivileges` return `ErrUnsupported`, and the kernel-driver methods capture
-the whole device; see [macOS notes](#macos).
+`USBDEVFS_CAP_*` bits). On macOS and FreeBSD, `ClaimPort`, `ReleasePort`, and
+`DropPrivileges` return `ErrUnsupported`. On macOS the kernel-driver methods
+capture the whole device; see [macOS notes](#macos) and
+[FreeBSD notes](#freebsd).
 
 `Reset` re-enumerates the device: if its descriptors are unchanged the handle
 stays usable, otherwise the reset fails (the device looks disconnected) and you
@@ -393,7 +435,8 @@ unrecognized capability types or payloads too short to decode.
 ### Hotplug
 
 `Context.HotplugEvents()` returns a channel of device arrival/removal events (from
-kernel netlink uevents on Linux, IOKit matching notifications on macOS). Only
+kernel netlink uevents on Linux, IOKit matching notifications on macOS, devd on
+FreeBSD). Only
 future events are delivered — devices already present when you subscribe are not
 replayed. Filter in your own loop:
 
@@ -412,12 +455,11 @@ for ev := range ch { // closed by usbCtx.Close()
 }
 ```
 
-Hotplug needs no special privileges on either platform. On Linux it reads the
-kernel's uevent netlink socket directly (no libudev); a sandbox that forbids
-joining its multicast group makes `HotplugEvents` return
-`ErrHotplugUnsupported`. When events
-are lost — the consumer fell behind its 16-event buffer, or on Linux the kernel's
-netlink buffer overflowed (`ENOBUFS`) — the channel receives a
+Hotplug needs no special privileges, except on FreeBSD without devd. On Linux it
+reads the kernel's uevent netlink socket directly (no libudev); a sandbox that
+forbids joining its multicast group makes `HotplugEvents` return
+`ErrHotplugUnsupported`. When events are lost — the consumer fell behind its 16-event buffer, or on Linux the kernel's
+netlink buffer overflowed (`ENOBUFS`), or on FreeBSD devd restarted — the channel receives a
 `usb.HotplugEventsLost` event once there is room; re-enumerate then to resync.
 (On macOS, `ev.Path` is `iokit://<locationID>` rather than a `/dev` node.)
 
@@ -464,7 +506,7 @@ Flags:
 - `-vid <id> -pid <id>` — also open the matching device and print read-only details
   (speed, capabilities, active configuration, manufacturer/product/serial strings,
   each interface's driver, the full descriptor tree, and, for USB 2.01 and later,
-  the BOS capabilities). The output is the same on Linux and macOS:
+  the BOS capabilities). The output is the same on every OS:
 
 ```bash
 go run ./cmd/lsusb -vid 0x0557 -pid 0x7000
@@ -475,10 +517,10 @@ go run ./cmd/lsusb -vid 0x0557 -pid 0x7000
 Unit tests run without hardware:
 
 - The public package swaps its `openDevice` seam for a fake device (a fake usbfs
-  device on Linux, fake IOKit device and interfaces on macOS) to test handle and
-  transfer logic.
-- The low-level `usbfs` package swaps its `ioctl` seam for a fake that checks
-  every method's request-building.
+  device on Linux, fake IOKit device and interfaces on macOS, a fake ugen device on
+  FreeBSD) to test handle and transfer logic.
+- The low-level `usbfs` and `ugen` packages swap their ioctl seams for fake
+  kernels that check request-building and drive the asynchronous engines.
 - Enumeration is tested against in-memory and on-disk sysfs trees.
 
 ```bash
@@ -488,9 +530,10 @@ go test ./...
 CI (`.github/workflows/ci.yml`) runs gofmt, `go vet` (with and without `usbhw`),
 `go test -race` on Linux and macOS, a cross-compile of the packages and their test
 binaries for every Linux architecture Go supports (including the 32-bit and
-PowerPC/MIPS ones) and for macOS, a 30-second run of each fuzz target, and
-`golangci-lint` for Linux and macOS with and without `usbhw`, and the
-`qemu-test` integration suite under KVM.
+PowerPC/MIPS ones), for macOS, and for FreeBSD, a 30-second run of each fuzz
+target, `golangci-lint` for all three systems with and without `usbhw`, and the
+`qemu-test` integration suite on Linux and FreeBSD guests under KVM. The unit
+tests also run in a FreeBSD guest.
 
 Integration tests that drive the real kernel USB stack (sysfs, `/dev/bus/usb`
 ioctls, the URB submit/reap/epoll engine, iso, streams) are guarded by the
@@ -507,7 +550,7 @@ go test -tags usbhw ./...   # point USB_TEST_DEV=/dev/bus/usb/BBB/DDD at a devic
 ### Testing with `qemu-test` (no hardware, runs from macOS too)
 
 [`qemu-test`](https://samuelks.com/qemu-test) is a `go test -exec` wrapper:
-`go test` cross-compiles the test package for Linux, and `qemu-test` boots a VM
+`go test` cross-compiles the test package for the guest, and `qemu-test` boots a VM
 with QEMU-emulated USB devices, runs the test binary there as root, and returns
 its exit status. So the `usbhw` suite runs without any physical hardware or
 Linux host. `qemu-test test [vm flags] -- [go test flags]` sets
@@ -541,13 +584,22 @@ qemu-test test -module xhci_pci -module usbhid -qemu.device qemu-xhci,id=xhci \
     -- -tags usbhw -v -run TestHotplugArriveAndLeave ./internal/qemutest
 ```
 
+With `-os freebsd` the guest runs a FreeBSD GENERIC kernel, which needs only
+`-module snd_uaudio`, for audio:
+
+```bash
+qemu-test test -os freebsd -qemu.device qemu-xhci,id=xhci -qemu.device usb-kbd,bus=xhci.0 \
+    -- -tags usbhw -v ./internal/qemutest
+qemu-test test -os freebsd -- ./...       # the unit tests, on FreeBSD
+```
+
 `-arch <goarch>` (a VM flag) picks the guest architecture, e.g. `-arch ppc64`
 for a big-endian run. The VM's wall-clock limit is the `go test -timeout`
 plus 1m.
 
 `run-qemu-tests.sh` runs the whole `usbhw` suite for you: it boots one VM per
-device class (HID, mass storage, audio, UAS, and a controller-only run for
-hotplug), creates the backing disk image the storage/UAS scenarios need, scopes
+device class (HID, mass storage, audio, UAS, a controller-only run for
+hotplug, and on FreeBSD an unplug during a transfer), creates the backing disk image the storage/UAS scenarios need, scopes
 each run to the matching tests, and prints a pass/fail summary (non-zero exit on
 any failure). Arguments before `--` are forwarded to every scenario as
 `qemu-test` VM flags, arguments after it as `go test` flags, and `SCENARIOS`
@@ -557,6 +609,7 @@ selects a subset:
 ./run-qemu-tests.sh                       # all scenarios
 ./run-qemu-tests.sh -v                    # verbose qemu-test (boot console) output
 ./run-qemu-tests.sh -arch ppc64           # big-endian guest
+./run-qemu-tests.sh -os freebsd           # FreeBSD guest
 ./run-qemu-tests.sh -- -timeout 15m       # longer go test timeout
 SCENARIOS="hid hotplug" ./run-qemu-tests.sh
 ```

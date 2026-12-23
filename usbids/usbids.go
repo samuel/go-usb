@@ -23,6 +23,7 @@ var idsSearchPaths = []string{
 	"/usr/share/misc/usb.ids",
 	"/var/lib/usbutils/usb.ids",
 	"/usr/share/usb.ids",
+	"/usr/local/share/usbids/usb.ids", // FreeBSD misc/usbids port
 }
 
 // IDs is a parsed usb.ids database mapping numeric vendor, product, and class

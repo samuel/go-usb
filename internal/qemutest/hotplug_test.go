@@ -1,4 +1,4 @@
-//go:build usbhw && linux
+//go:build usbhw && (linux || freebsd)
 
 package qemutest
 
@@ -47,13 +47,14 @@ func waitHotplug(t *testing.T, ch <-chan usb.HotplugEvent, want usb.HotplugEvent
 }
 
 // TestHotplugArriveAndLeave drives a real device arrival and removal through the
-// kernel's netlink uevent path: it adds a keyboard over QMP, asserts a
+// kernel's event path, netlink uevents on Linux and devctl on FreeBSD: it adds a keyboard over QMP, asserts a
 // DeviceArrived event, then deletes it and asserts a DeviceLeft event. It requires
 // a qemu-xhci controller with id "xhci" and no pre-attached keyboard. Run it with:
 //
 //	qemu-test test -module xhci_pci -module usbhid -qemu.device qemu-xhci,id=xhci \
 //	    -- -tags usbhw -v -run TestHotplugArriveAndLeave .
 func TestHotplugArriveAndLeave(t *testing.T) {
+	settleBus(t)
 	c := usb.NewContext()
 	t.Cleanup(func() { _ = c.Close() })
 

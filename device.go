@@ -66,7 +66,7 @@ type Device struct {
 	// MaxPowerMilliAmps is MaxPower in milliamps, or 0 if unparseable.
 	MaxPowerMilliAmps int
 	// Wakeup is "enabled" or "disabled", or "" when the device does not support
-	// remote wakeup. It is always "" on macOS.
+	// remote wakeup. It is always "" on macOS and FreeBSD.
 	Wakeup string
 	// NumPorts is the number of downstream ports of a hub, or 0.
 	NumPorts int
