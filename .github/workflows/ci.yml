@@ -151,7 +151,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86
 
       - name: Install qemu-test
-        run: go install samuelks.com/qemu-test@latest
+        run: go install samuelks.com/qemu-test@v0.0.1
 
       - name: Run usbhw suite
         run: ./run-qemu-tests.sh -kvm on -- -timeout 5m
@@ -180,7 +180,7 @@ jobs:
           sudo ln -s /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/qemu/edk2-x86_64-code.fd
 
       - name: Install qemu-test
-        run: go install samuelks.com/qemu-test@latest
+        run: go install samuelks.com/qemu-test@v0.0.1
 
       - name: Run unit tests
         run: qemu-test test -os freebsd -kvm on -- -timeout 5m ./...
