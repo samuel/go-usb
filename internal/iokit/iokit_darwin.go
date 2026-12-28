@@ -9,6 +9,7 @@
 package iokit
 
 import (
+	"fmt"
 	"sync"
 	"unsafe"
 
@@ -97,14 +98,38 @@ func Enumerate() ([]*Node, error) {
 	}
 	defer root.Release()
 
+	// The plane doesn't exist on a machine without USB, such as some VMs.
+	if planes, ok := root.Property("IORegistryPlanes").(map[string]any); ok && planes[ioreg.PlaneUSB] == nil {
+		return nil, nil
+	}
+	roots, err := retryRegistry(func() ([]*Node, error) { return walkControllers(root) })
+	if err != nil {
+		return nil, fmt.Errorf("iokit: enumerate: %w", err)
+	}
+	return roots, nil
+}
+
+// walkControllers returns the host controllers below the registry root.
+func walkControllers(root ioreg.Object) ([]*Node, error) {
 	var roots []*Node
-	for ctrl := range root.Children(ioreg.PlaneUSB) {
+	for ctrl, err := range root.Children(ioreg.PlaneUSB) {
+		if err != nil {
+			return nil, err
+		}
+		children, err := walkDevices(ctrl)
+		if err != nil {
+			return nil, err
+		}
+		numPorts, err := countPorts(ctrl)
+		if err != nil {
+			return nil, err
+		}
 		roots = append(roots, &Node{
 			Properties:   ctrl.Properties(),
 			ClassName:    ctrl.Class(),
 			IsController: true,
-			Children:     walkDevices(ctrl),
-			NumPorts:     countPorts(ctrl),
+			Children:     children,
+			NumPorts:     numPorts,
 		})
 	}
 	return roots, nil
@@ -112,33 +137,55 @@ func Enumerate() ([]*Node, error) {
 
 // walkDevices returns the IOUSBHostDevice subtrees among parent's IOUSB-plane
 // children.
-func walkDevices(parent ioreg.Object) []*Node {
+func walkDevices(parent ioreg.Object) ([]*Node, error) {
 	var devs []*Node
-	for child := range parent.Children(ioreg.PlaneUSB) {
+	for child, err := range parent.Children(ioreg.PlaneUSB) {
+		if err != nil {
+			return nil, err
+		}
 		if !child.ConformsTo("IOUSBHostDevice") {
 			continue
+		}
+		interfaces, err := collectInterfaces(child)
+		if err != nil {
+			return nil, err
+		}
+		children, err := walkDevices(child)
+		if err != nil {
+			return nil, err
+		}
+		numPorts, err := countPorts(child)
+		if err != nil {
+			return nil, err
 		}
 		props := child.Properties()
 		numConfigs, _ := props["bNumConfigurations"].(int64)
 		devs = append(devs, &Node{
 			Properties:        props,
 			ClassName:         child.Class(),
-			Interfaces:        collectInterfaces(child),
-			Children:          walkDevices(child),
+			Interfaces:        interfaces,
+			Children:          children,
 			ConfigDescriptors: readConfigDescriptors(uint32(child), int(numConfigs)),
-			NumPorts:          countPorts(child),
+			NumPorts:          numPorts,
 		})
 	}
-	return devs
+	return devs, nil
 }
 
 // collectInterfaces returns dev's IOUSBHostInterface children.
-func collectInterfaces(dev ioreg.Object) []InterfaceNode {
+func collectInterfaces(dev ioreg.Object) ([]InterfaceNode, error) {
 	var ifaces []InterfaceNode
-	for child := range dev.Children(ioreg.PlaneService) {
+	for child, err := range dev.Children(ioreg.PlaneService) {
+		if err != nil {
+			return nil, err
+		}
 		if child.ConformsTo("IOUSBHostInterface") {
-			ifaces = append(ifaces, InterfaceNode{Properties: child.Properties(), DevNodes: devNodes(child)})
+			nodes, err := devNodes(child)
+			if err != nil {
+				return nil, err
+			}
+			ifaces = append(ifaces, InterfaceNode{Properties: child.Properties(), DevNodes: nodes})
 		}
 	}
-	return ifaces
+	return ifaces, nil
 }

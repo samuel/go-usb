@@ -472,7 +472,11 @@ func (d *Device) InterfaceOwner(ifaceNum int) (string, error) {
 		return "", fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
 	}
 	defer svc.Release()
-	for _, in := range collectInterfaces(svc) {
+	ifaces, err := retryRegistry(func() ([]InterfaceNode, error) { return collectInterfaces(svc) })
+	if err != nil {
+		return "", fmt.Errorf("iokit: read interfaces: %w", err)
+	}
+	for _, in := range ifaces {
 		if n, ok := in.Properties["bInterfaceNumber"].(int64); ok && n == int64(ifaceNum) {
 			owner, _ := in.Properties["UsbExclusiveOwner"].(string)
 			return owner, nil

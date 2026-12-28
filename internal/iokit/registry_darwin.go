@@ -17,14 +17,36 @@ import (
 // devNodeKeys are the properties devNodes reads.
 var devNodeKeys = []string{"BSD Name", "IOCalloutDevice", "IODialinDevice"}
 
+// registryAttempts bounds how often a registry walk is restarted because the
+// registry changed.
+const registryAttempts = 5
+
+// retryRegistry calls read again while it fails because the registry changed.
+func retryRegistry[T any](read func() (T, error)) (T, error) {
+	var v T
+	var err error
+	for range registryAttempts {
+		if v, err = read(); !errors.Is(err, ioreg.ErrIteratorInvalid) {
+			break
+		}
+	}
+	return v, err
+}
+
 // findServiceByLocationID returns the IOUSBHostDevice with the given locationID,
 // or 0 if none matches. The caller must release it.
 //
 // IOKit compares the locationID itself, through IOPropertyMatch, instead of
 // every device being decoded here.
 func findServiceByLocationID(loc uint32) ioreg.Object {
-	svcs, err := ioreg.MatchingServices("IOUSBHostDevice", map[string]any{"locationID": int32(loc)})
-	if err != nil || len(svcs) == 0 {
+	svcs, err := retryRegistry(func() ([]ioreg.Object, error) {
+		return ioreg.MatchingServices("IOUSBHostDevice", map[string]any{"locationID": int32(loc)})
+	})
+	if err != nil {
+		slog.Debug("iokit: finding a device by locationID failed", "locationID", loc, "err", err)
+		return 0
+	}
+	if len(svcs) == 0 {
 		return 0
 	}
 	for _, s := range svcs[1:] {
@@ -65,29 +87,43 @@ func readConfigDescriptors(svc uint32, numConfigs int) [][]byte {
 
 // countPorts returns the number of downstream ports of a hub device or host
 // controller.
-func countPorts(entry ioreg.Object) int {
+func countPorts(entry ioreg.Object) (int, error) {
 	n := 0
-	eachPort(entry, func(ioreg.Object) { n++ })
-	return n
+	err := eachPort(entry, func(ioreg.Object) error {
+		n++
+		return nil
+	})
+	return n, err
 }
 
 // eachPort calls fn for each downstream port of a hub device or host
 // controller: its AppleUSBHostPort children, or, for a hub, those of its hub
-// driver. fn must not retain the port.
-func eachPort(entry ioreg.Object, fn func(port ioreg.Object)) {
-	for child := range entry.Children(ioreg.PlaneService) {
+// driver. It stops at the first error from fn. fn must not retain the port.
+func eachPort(entry ioreg.Object, fn func(port ioreg.Object) error) error {
+	for child, err := range entry.Children(ioreg.PlaneService) {
+		if err != nil {
+			return err
+		}
 		switch {
 		case child.ConformsTo("AppleUSBHostPort"):
-			fn(child)
+			if err := fn(child); err != nil {
+				return err
+			}
 		case child.ConformsTo("IOUSBHostInterface"):
 		default:
-			for gc := range child.Children(ioreg.PlaneService) {
+			for gc, err := range child.Children(ioreg.PlaneService) {
+				if err != nil {
+					return err
+				}
 				if gc.ConformsTo("AppleUSBHostPort") {
-					fn(gc)
+					if err := fn(gc); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
+	return nil
 }
 
 // HubPorts returns, for each downstream port of the hub, by port number - 1,
@@ -99,16 +135,23 @@ func (d *Device) HubPorts() ([]uint8, error) {
 		return nil, fmt.Errorf("iokit: no USB device with locationID %#x: %w", d.loc, usberr.ErrNoDevice)
 	}
 	defer svc.Release()
+	return retryRegistry(func() ([]uint8, error) { return hubPorts(svc) })
+}
+
+func hubPorts(hub ioreg.Object) ([]uint8, error) {
 	addrs := map[int]uint8{} // by port number
 	n := 0
-	eachPort(svc, func(port ioreg.Object) {
+	err := eachPort(hub, func(port ioreg.Object) error {
 		n++
 		num := n // a port without a number property counts in order
 		if b, ok := port.Property("port").([]byte); ok && len(b) >= 4 {
 			num = int(binary.LittleEndian.Uint32(b))
 		}
 		var addr uint8
-		for dev := range port.Children(ioreg.PlaneService) {
+		for dev, err := range port.Children(ioreg.PlaneService) {
+			if err != nil {
+				return err
+			}
 			if dev.ConformsTo("IOUSBHostDevice") {
 				if a, ok := dev.IntProperty("USB Address"); ok {
 					addr = uint8(a)
@@ -116,7 +159,11 @@ func (d *Device) HubPorts() ([]uint8, error) {
 			}
 		}
 		addrs[num] = addr
+		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("iokit: read hub ports: %w", err)
+	}
 	if n == 0 {
 		return nil, errors.New("iokit: device is not a hub")
 	}
@@ -132,10 +179,13 @@ func (d *Device) HubPorts() ([]uint8, error) {
 // devNodes returns the device nodes published below an interface: BSD names
 // (disks, network interfaces) and serial callout and dial-in devices, without
 // the /dev/ prefix.
-func devNodes(iface ioreg.Object) []string {
+func devNodes(iface ioreg.Object) ([]string, error) {
 	var nodes []string
 	seen := map[string]bool{}
-	for e := range iface.Descendants(ioreg.PlaneService) {
+	for e, err := range iface.Descendants(ioreg.PlaneService) {
+		if err != nil {
+			return nil, err
+		}
 		for _, k := range devNodeKeys {
 			if s := e.StringProperty(k); s != "" && !seen[s] {
 				seen[s] = true
@@ -143,5 +193,5 @@ func devNodes(iface ioreg.Object) []string {
 			}
 		}
 	}
-	return nodes
+	return nodes, nil
 }

@@ -91,6 +91,10 @@ type Interface struct {
 // and discovers its pipes. When a kernel driver already owns the interface the
 // error matches usb's ErrAccess.
 func (d *Device) OpenInterface(number int) (*Interface, error) {
+	return retryRegistry(func() (*Interface, error) { return d.openInterface(number) })
+}
+
+func (d *Device) openInterface(number int) (*Interface, error) {
 	req := ioUSBFindInterfaceRequest{
 		bInterfaceClass:    kIOUSBFindInterfaceDontCare,
 		bInterfaceSubClass: kIOUSBFindInterfaceDontCare,
@@ -108,6 +112,9 @@ func (d *Device) OpenInterface(number int) (*Interface, error) {
 	for {
 		svc := ioreg.Object(iter).Next()
 		if svc == 0 {
+			if iter != 0 && !ioreg.Object(iter).Valid() {
+				return nil, fmt.Errorf("iokit: find interface %d: %w", number, ioreg.ErrIteratorInvalid)
+			}
 			return nil, fmt.Errorf("iokit: interface %d not found", number)
 		}
 		iface, err := createPluginInterface(uint32(svc), cfUSBIfaceUserClient, uuidIOUSBInterfaceInterface650)
